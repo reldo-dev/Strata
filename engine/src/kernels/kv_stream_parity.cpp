@@ -314,9 +314,12 @@ bool run(int fmt) {
         ck(cudaDeviceSynchronize(), "lazy");
         int wrong = 0;
         // Also exercise the D2H write direction across the 8 registered host ranges via kv_unstage_to_host.
+        // Sentinel-fill lazy_dst before unstage so the memcmp cannot pass vacuously on pre-populated bytes.
         Pools lazy_dst;
         lazy_dst.lazy = true;
         lazy_dst.alloc(n_blocks, s, fmt, true);
+        for (const auto& lm : lazy_dst.lazy_owned)
+            std::memset(lm.ptr, 0xA5, lm.bytes);
         k::kv_unstage_to_host(stage.attn(ident), lazy_dst.p, fmt, 0, n_blocks, s, nullptr);
         ck(cudaDeviceSynchronize(), "lazy_unstage");
         for (size_t i = 0; i < lazy.arrays.size(); ++i) {
