@@ -9,8 +9,9 @@ What goes in BUNDLE:
   build machine's toolkit path is gone from the program.
 - lib/: the CUDA runtime libraries the programs need (libcudart, libcublas, libcublasLt), copied from the toolkit
   under their SONAME. The GPU driver's libcuda.so.1 is not in it: it comes with the NVIDIA driver.
-- runtime-lock.txt: the toolkit's exact conda packages with their MD5s (`micromamba env export --explicit --md5`),
-  so the same libraries, or the whole toolkit, can be installed again: `micromamba create -p DIR --file runtime-lock.txt`.
+- runtime-lock.txt (with --runtime-env): the runtime's exact conda-forge packages with their MD5s (`micromamba env export
+  --explicit --md5`), 9 packages that give byte-identical libraries; toolkit-lock.txt: the whole build toolkit the same way,
+  so it can be installed again: `micromamba create -p DIR --file toolkit-lock.txt`.
 - src/NAME/terminal/: the server and the Terminal at each build's commit (`git archive`), so an arm runs the server of
   its own tree where the plan says so (A6, the K/V pool).
 - tools/: the validation scripts (validate_local.py and the tools it runs) and the example plan.
@@ -21,8 +22,11 @@ The check it runs, and records in manifest.json: for each program, the highest G
 and the bundled libraries ask for, against Ubuntu 24.04 (glibc 2.39, libstdc++ GLIBCXX_3.4.33); `ldd` must resolve
 every library to BUNDLE/lib or a system folder, never to the build machine's toolkit; and `strata --geometry` must run.
 
-With --pack DIST it also writes DIST/strata-validation-BASE7-engines.tar.xz (everything but lib/),
-DIST/strata-validation-BASE7-cuda-runtime.tar.xz (lib/ and the lockfile) and DIST/SHA256SUMS for the two.
+With --pack DIST it also writes the folder that becomes the bundle branch (exp/validation-bundle): the archive of everything but
+lib/ (strata-validation-BASE7-engines.tar.xz, in parts under 95 MiB, GitHub's limit is 100 MiB a file), the lockfiles, the
+manifest, fetch_bundle.sh and SHA256SUMS. lib/ (about 820 MiB, 715 MiB of it libcublasLt) is not put in git: fetch_bundle.sh
+installs the same conda-forge packages from runtime-lock.txt (their MD5s are in it) and checks each library against the
+bundle's SHA256SUMS. --runtime-archive also archives lib/, for a place that takes large files.
 Standard library only (plus patchelf, readelf from binutils, ldd, git, tar, xz).
 """
 from __future__ import annotations
@@ -85,7 +89,11 @@ def main() -> int:
     ap.add_argument("--patchelf", default="patchelf")
     ap.add_argument("--micromamba")
     ap.add_argument("--mamba-root")
-    ap.add_argument("--pack", help="also write the two .tar.xz files and their SHA256SUMS here")
+    ap.add_argument("--runtime-env", help="a conda prefix with only the runtime (libcublas, cuda-cudart) of the same builds: "
+                                          "its explicit lockfile becomes runtime-lock.txt")
+    ap.add_argument("--pack", help="also write the folder that becomes the bundle branch: the engines archive (in parts "
+                                   "under 95 MiB), the lockfiles, the manifest, fetch_bundle.sh, SHA256SUMS")
+    ap.add_argument("--runtime-archive", action="store_true", help="with --pack: also archive lib/ (for a release, not git)")
     a = ap.parse_args()
 
     pm = json.load(open(os.path.join(a.pair, "manifest.json"), encoding="utf-8"))
@@ -113,8 +121,17 @@ def main() -> int:
     if a.micromamba:
         env = dict(os.environ, **({"MAMBA_ROOT_PREFIX": a.mamba_root} if a.mamba_root else {}))
         lock = run([a.micromamba, "env", "export", "-p", a.cuda, "--explicit", "--md5"], env=env)
-        open(os.path.join(a.out, "runtime-lock.txt"), "w").write(lock)
-        man["runtime_lock_packages"] = sum(1 for l in lock.splitlines() if l.startswith("https://"))
+        open(os.path.join(a.out, "toolkit-lock.txt"), "w").write(lock)
+        man["toolkit_lock_packages"] = sum(1 for l in lock.splitlines() if l.startswith("https://"))
+        if a.runtime_env:
+            # the runtime alone (9 packages): fetch_bundle.sh installs it and checks the libraries byte for byte
+            rl = run([a.micromamba, "env", "export", "-p", a.runtime_env, "--explicit", "--md5"], env=env)
+            open(os.path.join(a.out, "runtime-lock.txt"), "w").write(rl)
+            man["runtime_lock_packages"] = sum(1 for l in rl.splitlines() if l.startswith("https://"))
+            for ln in man["libs"]:
+                got = sha256(os.path.realpath(os.path.join(a.runtime_env, "lib", ln)))
+                if got != man["libs"][ln]["sha256"]:
+                    raise SystemExit(f"make_bundle: {ln} from --runtime-env differs from the toolkit's; pin the same builds")
         man["cuda_packages"] = sorted(l.rsplit("/", 1)[1].split("#")[0] for l in lock.splitlines()
                                       if l.startswith("https://") and re.search(r"/(cuda-|libcublas|libcudart)", l))
 
@@ -169,14 +186,41 @@ def main() -> int:
         top = os.path.basename(os.path.normpath(a.out))
         parent = os.path.dirname(os.path.abspath(a.out))
         eng = os.path.join(a.pack, f"strata-validation-{tag}-engines.tar.xz")
-        rt = os.path.join(a.pack, f"strata-validation-{tag}-cuda-runtime.tar.xz")
-        xz = dict(os.environ, XZ_OPT="-6 -T0")
-        subprocess.run(["tar", "-C", parent, "--exclude", f"{top}/lib", "-cJf", eng, top], check=True, env=xz)
-        subprocess.run(["tar", "-C", parent, "-cJf", rt, f"{top}/lib"], check=True, env=xz)
+        xz = dict(os.environ, XZ_OPT="-9 -T0")
+        # sorted names, fixed owner and time: the same bundle gives the same archive
+        tar = ["tar", "--sort=name", "--owner=0", "--group=0", "--numeric-owner", "--mtime=2026-12-09 00:00Z", "-C", parent]
+        subprocess.run(tar + ["--exclude", f"{top}/lib", "-cJf", eng, top], check=True, env=xz)
+        names = []
+        part = 95 << 20
+        if os.path.getsize(eng) > part:
+            with open(eng, "rb") as f:
+                i = 0
+                while chunk := f.read(part):
+                    pn = f"{eng}.part{i:02d}"
+                    open(pn, "wb").write(chunk)
+                    names.append(pn)
+                    i += 1
+            whole = sha256(eng)
+            os.remove(eng)
+        else:
+            names.append(eng)
+            whole = None
+        if a.runtime_archive:
+            rt = os.path.join(a.pack, f"strata-validation-{tag}-cuda-runtime.tar.xz")
+            subprocess.run(tar + ["-cJf", rt, f"{top}/lib"], check=True, env=xz)
+            names.append(rt)
+        for f in ("runtime-lock.txt", "toolkit-lock.txt", "manifest.json"):
+            if os.path.isfile(os.path.join(a.out, f)):
+                shutil.copyfile(os.path.join(a.out, f), os.path.join(a.pack, f))
+                names.append(os.path.join(a.pack, f))
+        shutil.copyfile(os.path.join(HERE, "fetch_bundle.sh"), os.path.join(a.pack, "fetch_bundle.sh"))
+        names.append(os.path.join(a.pack, "fetch_bundle.sh"))
         with open(os.path.join(a.pack, "SHA256SUMS"), "w") as f:
-            for p in (eng, rt):
+            for p in names:
                 f.write(f"{sha256(p)}  {os.path.basename(p)}\n")
-        print(f"make_bundle: packed {eng} ({os.path.getsize(eng) >> 20} MiB) and {rt} ({os.path.getsize(rt) >> 20} MiB)")
+            if whole:
+                f.write(f"{whole}  {os.path.basename(eng)}\n")   # the parts joined; checked after `cat`
+        print(f"make_bundle: packed {[os.path.basename(n) for n in names]} in {a.pack}")
     return 1 if problems else 0
 
 

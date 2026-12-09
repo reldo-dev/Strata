@@ -27,20 +27,25 @@ sh $B/tools/run_validation.sh $CFG2 $CONC --check   # the checks only; nothing s
 sh $B/tools/run_validation.sh $CFG2 $CONC           # every arm, then $OUT/summary.md
 ```
 
-`fetch_bundle.sh` is in the bundle and on the docs branch (`docs/cloud-experiments/fetch_bundle.sh`). It needs `gh` logged in
-with access to the fork (the release is a draft, which only the fork's collaborators see), and `python3-venv`
+`fetch_bundle.sh` is on the bundle branch and the docs branch (`docs/cloud-experiments/fetch_bundle.sh`). It clones the fork's
+branch `exp/validation-bundle` (public, no login), checks the SHA-256 of every part, unpacks the engines, installs the CUDA
+runtime from conda-forge with the exact packages in `runtime-lock.txt` (no root, nothing system-wide), and checks each library
+byte for byte against the bundle's checksums. It needs `git`, `curl`, `xz`, `bzip2` and `python3-venv`
 (`sudo apt install python3-venv`). `$CFG2` is the candidate's run config, only read. `$CONC` is `conctest2.py`, run unchanged.
 Its options are not known here: if they are not `--url URL --out PREFIX`, edit the `"drivers"` line of the plan file
 (`tools/validate-plan.example.json`) once. If a run stops halfway, the same command with `--resume` keeps the arms that finished
 cleanly.
+
+The engines are on a branch, not a GitHub release, because this cloud session may not create releases. The CUDA libraries are
+not in git (cuBLAS alone is 715 MiB); the lockfile and the checksums make them reproducible instead.
 
 What the bundle holds (cloud results, E14):
 
 | Part | What it is |
 |---|---|
 | `base/`, `stack/`, `itl/`, `kvlazy/`, `kvpool/` | The five engines (`strata`), built here from their commits by one `build_pair.py` run with the release settings for SM 8.9 and CUDA 12.9. The library path is set to the bundle's `lib/`. |
-| `lib/` | The CUDA runtime libraries the engines load: `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` (12.9). The driver's `libcuda.so.1` comes with the NVIDIA driver. |
-| `runtime-lock.txt` | The toolkit's exact conda-forge packages with their MD5s, to install the same libraries or the whole toolkit again. |
+| `lib/` | The CUDA runtime libraries the engines load: `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` (12.9), added by `fetch_bundle.sh` and checked against `SHA256SUMS`. The driver's `libcuda.so.1` comes with the NVIDIA driver. |
+| `runtime-lock.txt`, `toolkit-lock.txt` | The runtime's 9 conda-forge packages, and the whole build toolkit's 35, each with its MD5: the same libraries, or the same compiler, can be installed again. |
 | `src/NAME/terminal/` | The server of each build's commit. Arm A6 runs the K/V pool's own server. |
 | `tools/` | `validate_local.py` and the tools it runs, the plan file, `fetch_bundle.sh`, `run_validation.sh`. |
 | `manifest.json`, `build-manifest.json`, `SHA256SUMS` | Commits, trees, compiler and toolkit versions, both SHA-256s of each engine (as built and as bundled), the library check, and a checksum for every file. |
