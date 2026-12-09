@@ -1298,5 +1298,46 @@ int main() {
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
+    {
+        // EXPERIMENTAL (STRATA_RECURRENT_ACCOUNT): the recurrent part of an image leaves its K/V out, a chain counts every
+        // checkpoint, the cache sums its images, and the account says what --conversation-cache-mib does not see.
+        auto ckpt = [](int32_t n, size_t gdn) {
+            ConversationCheckpoint c;
+            c.ids.resize((size_t) n, 5);
+            c.gdn.assign(gdn, 1);
+            return c;
+        };
+        std::vector<ConversationCheckpoint> chain{ckpt(4, 1000), ckpt(8, 2000), ckpt(12, 3000)};
+        check(checkpoint_chain_bytes(chain) == chain[0].bytes() + chain[1].bytes() + chain[2].bytes(),
+              "account: a chain is the sum of its checkpoints");
+        check(checkpoint_chain_bytes({}) == 0, "account: an empty chain holds nothing");
+
+        auto img = image({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13});
+        img.checkpoints = chain;
+        img.kv.emplace_back(); img.kv.back().k.resize(4096, 0x11);   // K/V: in bytes(), not in the recurrent part
+        const size_t rec = recurrent_state_bytes(img);
+        check(rec == img.live.bytes() + checkpoint_chain_bytes(chain), "account: an image's recurrent part is live + chain");
+        check(img.bytes() >= rec + 4096, "account: the K/V is left out of the recurrent part");
+        SavedConversation split = img;
+        split.stage_images.push_back(img);
+        check(recurrent_state_bytes(split) == 2 * rec, "account: a split image counts its stages' recurrent parts");
+
+        ConversationCache cache(64u << 20, 4);
+        check(cache.recurrent_bytes() == 0, "account: an empty cache holds no recurrent state");
+        check(cache.put(std::move(img)), "account: park one image");
+        auto other = image({40, 41, 42});
+        const size_t other_rec = recurrent_state_bytes(other);
+        check(cache.put(std::move(other)), "account: park a second image");
+        check(cache.recurrent_bytes() == rec + other_rec, "account: the cache sums its images' recurrent parts");
+
+        RecurrentStateAccount a;
+        a.main_chain = 100; a.slot_chains = 200; a.slot_chain_max = 120; a.slot_checkpoints = 6;
+        a.images = 300; a.pool_idle = 40; a.writer_held = 50;
+        check(a.total() == 690, "account: the total is every holder");
+        check(a.outside_budget() == 350, "account: main chain + slot chains + writer-held are outside the budget");
+        const std::string line = a.line();
+        check(line.find("outside --conversation-cache-mib") != std::string::npos && line.find("6 checkpoints") != std::string::npos,
+              "account: the line names the holders");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

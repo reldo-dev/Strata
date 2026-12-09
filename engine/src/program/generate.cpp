@@ -17821,6 +17821,27 @@ int main(int argc, char** argv) {
             double rd_ms = 0.0;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        // EXPERIMENTAL, UNCOMPILED IN REVIEW (written without a CUDA toolkit): STRATA_RECURRENT_ACCOUNT=1 logs who holds
+        // checkpoint copies in RAM (RecurrentStateAccount, conversation_cache.hpp) at each request's start and after each
+        // batch admission.  Unset: nothing is read or printed.
+        const bool recurrent_account = [] { const char* e = std::getenv("STRATA_RECURRENT_ACCOUNT"); return e != nullptr && e[0] == '1'; }();
+        auto recurrent_account_log = [&](const char* when) {
+            if (!recurrent_account) return;
+            strata::core::RecurrentStateAccount a;
+            a.main_chain = strata::core::checkpoint_chain_bytes(checks);
+            for (const BSlot& s : bs) {
+                const size_t b = strata::core::checkpoint_chain_bytes(s.checks);
+                a.slot_chains += b;
+                a.slot_chain_max = std::max(a.slot_chain_max, b);
+                a.slot_checkpoints += s.checks.size();
+            }
+            a.images = conversations.recurrent_bytes();
+            a.pool_idle = ckpt_pool.idle_bytes();
+            if (spill_writer) spill_writer->for_each_held([&](const strata::core::SavedConversation& img) { a.writer_held += img.bytes(); });
+            const auto mem = strata::core::sample_host_memory();
+            std::fprintf(stderr, "strata serve: %s: %s; available RAM %.2f GiB\n", when, a.line().c_str(),
+                         mem ? (double) mem->available / 1073741824.0 : -1.0);
+        };
         uint64_t next_batch_gen = 1;
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
         // STRATA_BATCH_DF2_CONF=P (default: --draft-conf, else 0.35; 0 off): a slot's draft rows stop where the product of the selector's probabilities falls below P;
@@ -20994,6 +21015,7 @@ int main(int argc, char** argv) {
                     }
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
+            recurrent_account_log("request start");   // EXPERIMENTAL (STRATA_RECURRENT_ACCOUNT), before the writer's images go back
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
 #ifdef STRATA_WITH_LOOP
@@ -25353,6 +25375,7 @@ int main(int argc, char** argv) {
                     const auto tc4 = Clock::now();
                     std::fprintf(stderr, "strata batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
                                  (long long) live.size(), std::chrono::duration<double, std::milli>(tc4 - tc0).count());
+                    recurrent_account_log("after a batch admission");   // EXPERIMENTAL (STRATA_RECURRENT_ACCOUNT)
                     pc.admission((long long) live.size(), prompt_ms);
                     if (trace) {   // STRATA_TRACE: the admission's phases (ms), from the drain before BGEN to this copy
                         auto span = [](Clock::time_point a, Clock::time_point b) {
