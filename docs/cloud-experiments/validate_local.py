@@ -1,0 +1,756 @@
+"""The whole local validation in one command: checks first, then every arm of the plan, then one summary.
+
+    python validate_local.py --plan validate-plan.json            # check, run every arm, summarise
+    python validate_local.py --plan validate-plan.json --check    # the checks only; nothing starts
+    python validate_local.py --plan validate-plan.json --resume   # skip the arms that already finished cleanly
+    python validate_local.py --selftest                           # the dry run against the server's mock engine
+
+It only puts together the tools next to it: safe_test_config.py (a test copy of the production config per arm),
+run_arm.py (one engine start, every driver against it), mem_guard.py (the RAM guard and the process-tree sampler) and
+tier_reads.py (the expert reads in the engine log). It builds no prompts: the drivers named in the plan (conctest2.py)
+own the workloads, unchanged.
+
+What it does, in order:
+1. Checks (written to OUT/preflight.json). A "fail" stops the run before anything starts:
+   - each arm's program is in the build manifest and its SHA-256 matches; `ldd` finds every library; `--geometry` runs;
+   - nvidia-smi works, the driver is new enough, no other process uses the GPU, little GPU memory is in use;
+   - the port is free and no other `strata` engine runs (stop production first: `strata launch --stop`);
+   - the laptop is on mains power (a battery run is slower; --allow-battery to override);
+   - the model files and the driver scripts exist; there is room on the disk; swap, CPU governor, platform profile,
+     the OS and glibc are recorded; `sudo -n` works when the plan drops the page cache.
+2. For each arm, in the plan's order:
+   - its own folder OUT/arms/ARM with its own test config, log and spill folder (emptied before the start), so no arm
+     appends to another's log or adopts the conversations another spilled;
+   - wait until the GPU has cooled to `gpu_temp_max_c` and `cooldown_s` has passed since the last arm;
+   - check that nothing from an earlier arm is left: no process with an arm folder in its command line, the port free,
+     no process on the GPU;
+   - run mem_guard -> run_arm with the plan's environment, drivers, timeouts and idle time; sample nvidia-smi every
+     second into OUT/arms/ARM/gpu.csv (temperature, clocks, power, memory, throttle reasons);
+   - afterwards: kill and record any leftover, record and delete the spill folder, read the expert RAM the engine took;
+     an arm with "require_log" (the K/V pool's "strata kv-pool: ON") that never printed it is void (exit 10): its
+     feature fell back to the default path, so its numbers would be A1's.
+3. The expert RAM budget: by default it is Available RAM minus the headroom when the engine pins it, so it moves with
+   whatever else the computer holds. "expert_budget" in the plan (or per arm) decides: "check" (default) records each
+   arm's value and flags an arm more than 0.25 GiB from the first arm's; "from:A1" passes A1's value as
+   `--resident-budget-gib` (fixed); a number passes that number.
+4. OUT/summary.json and OUT/summary.md: one row per arm (exit codes, the guard, lowest Available RAM, peak anonymous
+   and locked memory of the process tree, swap, expert reads, GPU temperature and throttling, the expert RAM, times).
+
+Exit code: 0 every arm finished cleanly, 1 a check failed, 2 an arm failed. Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import mem_guard  # noqa: E402
+import safe_test_config  # noqa: E402
+
+# CUDA 12.x programs built for real SM89 code (no PTX) run on drivers from 525.60.13 on (minor version compatibility);
+# 575.51.03 is the driver that ships with CUDA 12.9, which the bundle's runtime is.
+DRIVER_MIN = (525, 60, 13)
+DRIVER_SHIPPED = (575, 51, 3)
+BUDGET_TOLERANCE_GIB = 0.25
+GPU_QUERY = "timestamp,temperature.gpu,clocks.sm,clocks.mem,power.draw,memory.used,pstate"
+
+
+# --------------------------------------------------------------------------------------------------- small helpers
+
+def sha256(p: str) -> str | None:
+    if not p or not os.path.isfile(p):
+        return None
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def sh(cmd: list[str], timeout: float = 30) -> tuple[int, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return -1, f"{type(e).__name__}: {e}"
+
+
+def meminfo(path: str = "/proc/meminfo") -> dict[str, int]:
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                out[k] = int(v.split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def port_free(port: int) -> bool:
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def procs_matching(needles: list[str], comm: str | None = None) -> list[dict]:
+    """Processes (not this one) whose command line contains one of needles, or whose name is comm."""
+    out = []
+    me = os.getpid()
+    for d in os.listdir("/proc") if os.path.isdir("/proc/self") else []:
+        if not d.isdigit() or int(d) == me:
+            continue
+        try:
+            cmd = open(f"/proc/{d}/cmdline", "rb").read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            name = open(f"/proc/{d}/comm").read().strip()
+        except OSError:
+            continue
+        if not cmd:
+            continue
+        if (comm and name == comm) or any(n and n in cmd for n in needles):
+            out.append({"pid": int(d), "comm": name, "cmd": cmd[:300]})
+    return out
+
+
+def kill_pids(pids: list[int]) -> None:
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for p in pids:
+            try:
+                os.kill(p, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(3)
+
+
+def nvsmi(query: str) -> tuple[int, list[list[str]]]:
+    rc, out = sh(["nvidia-smi", f"--query-{query}", "--format=csv,noheader,nounits"])
+    if rc != 0:
+        return rc, []
+    return 0, [[c.strip() for c in line.split(",")] for line in out.splitlines() if line.strip()]
+
+
+def gpu_apps() -> list[list[str]]:
+    rc, rows = nvsmi("compute-apps=pid,process_name,used_memory")
+    return [r for r in rows if r and r[0] not in ("", "No running processes found")] if rc == 0 else []
+
+
+def gpu_temp() -> float | None:
+    rc, rows = nvsmi("gpu=temperature.gpu")
+    try:
+        return max(float(r[0]) for r in rows) if rc == 0 and rows else None
+    except ValueError:
+        return None
+
+
+def cpu_temps() -> dict[str, float]:
+    out = {}
+    for z in sorted(os.listdir("/sys/class/thermal")) if os.path.isdir("/sys/class/thermal") else []:
+        try:
+            t = open(f"/sys/class/thermal/{z}/type").read().strip()
+            v = int(open(f"/sys/class/thermal/{z}/temp").read()) / 1000
+            out[f"{z}:{t}"] = v
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def expand(x):
+    if isinstance(x, str):
+        return os.path.expandvars(os.path.expanduser(x))
+    if isinstance(x, list):
+        return [expand(v) for v in x]
+    if isinstance(x, dict):
+        return {k: expand(v) for k, v in x.items()}
+    return x
+
+
+def ver(s: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in re.findall(r"\d+", s)[:3])
+
+
+BUDGET_RE = re.compile(r"(?:resident RAM mode|resident RAM): ([\d.]+) GiB of experts in RAM")
+
+
+def expert_ram_gib(log_path: str | None) -> float | None:
+    """The expert RAM copy the engine took, from its log (the first "resident RAM mode: X GiB of experts in RAM")."""
+    if not log_path or not os.path.isfile(log_path):
+        return None
+    with open(log_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = BUDGET_RE.search(line)
+            if m:
+                return float(m.group(1))
+    return None
+
+
+# --------------------------------------------------------------------------------------------------- the plan
+
+def load_plan(path: str) -> dict:
+    with open(path, encoding="utf-8") as f:
+        p = expand(json.load(f))
+    p.setdefault("engine", "strata")
+    p.setdefault("port", 8090)
+    p.setdefault("abort_gib", 3.0)
+    p.setdefault("min_free_mib", 4096)
+    p.setdefault("idle_s", 60)
+    p.setdefault("cooldown_s", 120)
+    p.setdefault("gpu_temp_max_c", 50)
+    p.setdefault("cooldown_max_s", 1200)
+    p.setdefault("ready_timeout_s", 1800)
+    p.setdefault("driver_timeout_s", 7200)
+    p.setdefault("stop_wait_s", 60)
+    p.setdefault("drop_caches", True)
+    p.setdefault("min_disk_gib", 40)
+    p.setdefault("expert_budget", "check")
+    p.setdefault("common_env", {})
+    p.setdefault("common_args", "")
+    p.setdefault("smoke_driver", True)
+    p.setdefault("keep_spill", False)
+    for k in ("out", "prod_config", "manifest", "server", "drivers", "arms"):
+        if k not in p:
+            raise SystemExit(f"validate_local: the plan has no \"{k}\"")
+    names = [a["name"] for a in p["arms"]]
+    if len(set(names)) != len(names):
+        raise SystemExit(f"validate_local: arm names repeat: {names}")
+    builds = {b: v for b, v in json.load(open(p["manifest"], encoding="utf-8"))["builds"].items()}
+    for a in p["arms"]:
+        if a["build"] not in builds:
+            raise SystemExit(f"validate_local: arm {a['name']}: build {a['build']!r} is not in the manifest ({sorted(builds)})")
+    p["_builds"] = builds
+    return p
+
+
+def binary_of(plan: dict, build: str) -> str:
+    """The program of a build: the bundle's copy when the plan names a bundle folder, else the manifest's path."""
+    b = plan["_builds"][build]
+    if plan.get("bundle_dir"):
+        return os.path.join(plan["bundle_dir"], build, "strata")
+    return b["binary"]
+
+
+# --------------------------------------------------------------------------------------------------- 1. checks
+
+def preflight(plan: dict, allow_battery: bool = False) -> list[dict]:
+    res: list[dict] = []
+    mock = plan["engine"] == "mock"
+
+    def add(name: str, status: str, detail) -> None:
+        res.append({"check": name, "status": status, "detail": detail})
+
+    # the programs
+    seen = set()
+    for arm in plan["arms"]:
+        b = arm["build"]
+        if b in seen:
+            continue
+        seen.add(b)
+        exe, want = binary_of(plan, b), plan["_builds"][b].get("sha256") or plan["_builds"][b].get("binary_sha256")
+        got = sha256(exe)
+        add(f"binary {b}: SHA-256", "ok" if got and got == want else "fail", {"path": exe, "manifest": want, "file": got})
+        if mock:
+            add(f"binary {b}: libraries and --geometry", "skip", "mock engine")
+            continue
+        rc, out = sh(["ldd", exe])
+        missing = [l.strip() for l in out.splitlines() if "not found" in l]
+        add(f"binary {b}: ldd", "ok" if rc == 0 and not missing else "fail", missing or "every library found")
+        rc, out = sh([exe, "--geometry"], timeout=60)
+        add(f"binary {b}: --geometry", "ok" if rc == 0 else "fail", out[-300:])
+    # the GPU
+    if mock:
+        add("GPU", "skip", "mock engine")
+    else:
+        rc, rows = nvsmi("gpu=name,driver_version,memory.total,memory.used")
+        if rc != 0 or not rows:
+            add("nvidia-smi", "fail", "nvidia-smi did not answer: is the NVIDIA driver installed and loaded?")
+        else:
+            name, drv, tot, used = rows[0][:4]
+            v = ver(drv)
+            st = "fail" if v < DRIVER_MIN else "warn" if v < DRIVER_SHIPPED else "ok"
+            add("NVIDIA driver", st, f"{name}, driver {drv} (needs >= {'.'.join(map(str, DRIVER_MIN))}; "
+                                     f"{'.'.join(map(str, DRIVER_SHIPPED))} or newer matches the bundled CUDA 12.9 runtime)")
+            add("GPU memory in use", "ok" if float(used) < 500 else "warn", f"{used} of {tot} MiB")
+            apps = gpu_apps()
+            add("other GPU processes", "fail" if apps else "ok", apps or "none")
+    # production and the port
+    eng = procs_matching([], comm="strata") + procs_matching(["serve/server.py", "serve.server"])
+    add("other strata engines or servers", "fail" if eng else "ok",
+        {"found": eng, "fix": "stop production first (strata launch --stop) so it holds no RAM or VRAM"} if eng else "none")
+    add(f"port {plan['port']}", "ok" if port_free(plan["port"]) else "fail", "free" if port_free(plan["port"]) else "in use")
+    # power and clocks
+    mains = []
+    for d in os.listdir("/sys/class/power_supply") if os.path.isdir("/sys/class/power_supply") else []:
+        try:
+            if open(f"/sys/class/power_supply/{d}/type").read().strip() == "Mains":
+                mains.append(open(f"/sys/class/power_supply/{d}/online").read().strip() == "1")
+        except OSError:
+            continue
+    if not mains:
+        add("mains power", "skip" if mock else "warn", "no Mains supply in /sys/class/power_supply")
+    else:
+        on = any(mains)
+        add("mains power", "ok" if on else ("warn" if allow_battery or mock else "fail"),
+            "on mains" if on else "on battery: plug the charger in (or --allow-battery)")
+    govs = set()
+    for c in os.listdir("/sys/devices/system/cpu") if os.path.isdir("/sys/devices/system/cpu") else []:
+        try:
+            govs.add(open(f"/sys/devices/system/cpu/{c}/cpufreq/scaling_governor").read().strip())
+        except OSError:
+            continue
+    add("CPU governor", "ok" if len(govs) <= 1 else "warn", sorted(govs) or "not exposed")
+    try:
+        prof = open("/sys/firmware/acpi/platform_profile").read().strip()
+    except OSError:
+        prof = "not exposed"
+    add("platform profile", "ok", prof)
+    # memory, swap, disk
+    m = meminfo()
+    avail = m.get("MemAvailable", 0) / 2**20
+    add("available RAM", "ok" if avail >= plan["abort_gib"] + 8 else "warn", f"{avail:.1f} GiB")
+    sw = (m.get("SwapTotal", 0) - m.get("SwapFree", 0)) / 1024
+    add("swap in use", "ok" if sw < 512 else "warn", f"{sw:.0f} MiB of {m.get('SwapTotal', 0) / 1024:.0f} MiB")
+    os.makedirs(plan["out"], exist_ok=True)
+    free = shutil.disk_usage(plan["out"]).free / 2**30
+    add("disk free at OUT", "ok" if free >= plan["min_disk_gib"] else "fail", f"{free:.0f} GiB (wants {plan['min_disk_gib']})")
+    if plan["drop_caches"]:
+        rc, _ = sh(["sudo", "-n", "true"])
+        add("sudo -n (drop the page cache)", "ok" if rc == 0 or os.geteuid() == 0 else "warn",
+            "ok" if rc == 0 or os.geteuid() == 0 else "run `sudo -v` first, or the first request of each arm may be warm")
+    # inputs
+    try:
+        prod = json.load(open(plan["prod_config"], encoding="utf-8"))
+        add("production config", "ok", plan["prod_config"])
+        ggufs = [a for a in map(str, prod.get("args", [])) if a.lower().endswith(".gguf")]
+        miss = [g for g in ggufs if not os.path.isfile(g)]
+        add("model files", "fail" if miss else "ok", miss or ggufs or "no .gguf in args")
+    except (OSError, ValueError) as e:
+        add("production config", "fail", str(e))
+    scripts = sorted({t for d in plan["drivers"] for t in d.split() if t.endswith(".py") and "{" not in t})
+    miss = [s for s in scripts if not os.path.isfile(s)]
+    add("driver scripts", "fail" if miss else "ok", miss or scripts)
+    add("server.py", "ok" if os.path.isfile(plan["server"]) else "fail", plan["server"])
+    # the system, recorded
+    osr = {}
+    try:
+        for line in open("/etc/os-release"):
+            k, _, v = line.strip().partition("=")
+            osr[k] = v.strip('"')
+    except OSError:
+        pass
+    add("system", "ok", {"os": osr.get("PRETTY_NAME"), "kernel": os.uname().release,
+                         "glibc": os.confstr("CS_GNU_LIBC_VERSION") if hasattr(os, "confstr") else None,
+                         "python": sys.version.split()[0]})
+    return res
+
+
+# --------------------------------------------------------------------------------------------------- 2. one arm
+
+def wait_cool(plan: dict, last_stop: float | None, mock: bool) -> dict:
+    t0 = time.time()
+    rec = {"cpu_before": cpu_temps()}
+    if last_stop is not None:
+        time.sleep(max(0.0, plan["cooldown_s"] - (time.time() - last_stop)))
+    if not mock:
+        while True:
+            t = gpu_temp()
+            if t is None or t <= plan["gpu_temp_max_c"] or time.time() - t0 > plan["cooldown_max_s"]:
+                rec["gpu_temp_c"] = t
+                rec["cooled"] = t is None or t <= plan["gpu_temp_max_c"]
+                break
+            time.sleep(10)
+    rec["waited_s"] = round(time.time() - t0, 1)
+    rec["cpu_after"] = cpu_temps()
+    return rec
+
+
+def leftovers(plan: dict, mock: bool) -> dict:
+    """Anything an earlier arm left: our processes (an arm folder in the command line), the port, GPU processes."""
+    arms_dir = os.path.join(os.path.abspath(plan["out"]), "arms") + os.sep
+    ours = procs_matching([arms_dir])
+    return {"processes": ours, "port_free": port_free(plan["port"]), "gpu_apps": [] if mock else gpu_apps()}
+
+
+def start_gpu_sampler(path: str, mock: bool) -> subprocess.Popen | None:
+    if mock or shutil.which("nvidia-smi") is None:
+        return None
+    q = GPU_QUERY
+    rc, helptext = sh(["nvidia-smi", "--help-query-gpu"])
+    q += ",clocks_event_reasons.active" if "clocks_event_reasons.active" in helptext else ",clocks_throttle_reasons.active"
+    f = open(path, "w")
+    f.write(q + "\n")
+    f.flush()
+    return subprocess.Popen(["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits", "-lms", "1000"],
+                            stdout=f, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def run_one(plan: dict, arm: dict, base_budget: float | None, py: str, extra_meminfo: str | None) -> dict:
+    name = arm["name"]
+    adir = os.path.join(os.path.abspath(plan["out"]), "arms", name)
+    if os.path.isdir(adir):
+        shutil.rmtree(adir)
+    os.makedirs(adir)
+    rec: dict = {"arm": name, "build": arm["build"], "dir": adir}
+    exe = binary_of(plan, arm["build"])
+    add_args = (plan["common_args"] + " " + arm.get("add_args", "")).split()
+    budget = arm.get("expert_budget", plan["expert_budget"])
+    if isinstance(budget, (int, float)) and not isinstance(budget, bool):
+        add_args += ["--resident-budget-gib", f"{float(budget):.2f}"]
+    elif isinstance(budget, str) and budget.startswith("from:"):
+        if base_budget is None:
+            rec["error"] = f"expert_budget {budget}: that arm's expert RAM is not known (did it run and log it?)"
+            rec["rc"] = 9
+            return rec
+        add_args += ["--resident-budget-gib", f"{base_budget:.2f}"]
+    rec["expert_budget_rule"] = budget
+    prod = json.load(open(plan["prod_config"], encoding="utf-8"))
+    cfg, notes = safe_test_config.make_test_config(prod, adir, plan["min_free_mib"], exe=exe, name=name, add_args=add_args)
+    cfg_path = os.path.join(adir, f"test-config-{name}.json")
+    json.dump(cfg, open(cfg_path, "w", encoding="utf-8"), indent=1)
+    os.makedirs(os.path.join(adir, "spill"), exist_ok=True)
+    rec["config_notes"] = notes
+    env = {**plan["common_env"], **arm.get("env", {})}
+    env = {k: str(v).replace("{armdir}", adir) for k, v in env.items()}
+    drivers = list(plan["drivers"])
+    if plan["smoke_driver"]:
+        drivers.insert(0, f"{py} {os.path.join(HERE, 'plumbing_driver.py')} --url {{base_url}} --out {{out}}/{{arm}}-plumbing.jsonl")
+    ra = [py, os.path.join(HERE, "run_arm.py"), "--arm", name, "--config", cfg_path, "--server", arm.get("server", plan["server"]),
+          "--out", adir, "--port", str(plan["port"]), "--engine", plan["engine"], "--idle", str(arm.get("idle_s", plan["idle_s"])),
+          "--ready-timeout", str(arm.get("ready_timeout_s", plan["ready_timeout_s"])),
+          "--driver-timeout", str(arm.get("driver_timeout_s", plan["driver_timeout_s"])),
+          "--stop-wait", str(plan["stop_wait_s"]), "--fresh-spill", "--python", plan.get("server_python", py)]
+    if plan["drop_caches"] and plan["engine"] != "mock":
+        ra.append("--drop-caches")
+    for k, v in env.items():
+        ra += ["--env", f"{k}={v}"]
+    for d in drivers:
+        ra += ["--driver", d]
+    guard = [py, os.path.join(HERE, "mem_guard.py"), "--abort-gib", str(plan["abort_gib"]), "--csv", os.path.join(adir, "mem.csv")]
+    if extra_meminfo:
+        guard += ["--meminfo", extra_meminfo]
+    cmd = guard + ["--"] + ra
+    rec["cmd"] = cmd
+    sampler = start_gpu_sampler(os.path.join(adir, "gpu.csv"), plan["engine"] == "mock")
+    t = time.time()
+    with open(os.path.join(adir, "orchestration.log"), "w") as lf:
+        rec["rc"] = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT).returncode
+    rec["wall_s"] = round(time.time() - t, 1)
+    if sampler:
+        mem_guard.stop_tree(sampler, grace=5)
+    # leftovers of this arm: killed here, recorded, and the arm counts as failed
+    left = procs_matching([adir + os.sep, cfg_path])
+    if left:
+        kill_pids([p["pid"] for p in left])
+        rec["leftovers_killed"] = left
+        rec["rc"] = rec["rc"] or 7
+    sp = os.path.join(adir, "spill")
+    rec["spill_mib"] = round(sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(sp) for f in fs) / 2**20, 1)
+    if not plan["keep_spill"]:
+        shutil.rmtree(sp, ignore_errors=True)
+    rec["expert_ram_gib"] = expert_ram_gib(os.path.join(adir, f"{name}-engine.log"))
+    rec.update(summarise_arm(adir, name))
+    # an arm whose feature did not start (no CUDA VMM for the K/V pool, say) falls back quietly: it is void, not a result
+    req = arm.get("require_log", [])
+    if req:
+        text = ""
+        for f in (f"{name}-engine.log", f"{name}-server.out"):
+            fp = os.path.join(adir, f)
+            if os.path.isfile(fp):
+                text += open(fp, encoding="utf-8", errors="replace").read()
+        missing = [r for r in req if not re.search(r, text)]
+        rec["require_log_missing"] = missing
+        if missing and rec["rc"] in (0, 4):
+            rec["rc"] = 10
+            rec["error"] = f"void: the logs never printed {missing}"
+    return rec
+
+
+def _col(rows: list[dict], k: str, fn):
+    vals = []
+    for r in rows:
+        try:
+            vals.append(float(r.get(k) or "nan"))
+        except ValueError:
+            continue
+    vals = [v for v in vals if v == v]
+    return round(fn(vals), 2) if vals else None
+
+
+def summarise_arm(adir: str, name: str) -> dict:
+    out: dict = {}
+    try:
+        a = json.load(open(os.path.join(adir, f"{name}-arm.json"), encoding="utf-8"))
+        out["drivers_rc"] = [d["rc"] for d in a.get("drivers", [])]
+        out["ready_s"] = round(a["t_ready"] - a["t_start"], 1) if "t_ready" in a else None
+        out["exe_sha256"] = a.get("exe_sha256")
+        out["stopped_by"] = a.get("stopped_by")
+        out["drop_caches"] = a.get("drop_caches")
+    except (OSError, ValueError, KeyError):
+        out["arm_json"] = "missing"
+    try:
+        rows = list(csv.DictReader(open(os.path.join(adir, "mem.csv"))))
+        out["min_available_gib"] = _col(rows, "available_gib", min)
+        out["peak_tree_rssanon_mib"] = _col(rows, "tree_rssanon_mib", max)
+        out["peak_tree_vmlck_mib"] = _col(rows, "tree_vmlck_mib", max)
+        out["peak_tree_vmpin_mib"] = _col(rows, "tree_vmpin_mib", max)
+        out["tree_read_mib"] = _col(rows, "tree_read_mib", max)
+        out["peak_swap_used_mib"] = _col(rows, "swap_used_mib", max)
+    except OSError:
+        pass
+    g = os.path.join(adir, "gpu.csv")
+    if os.path.isfile(g):
+        lines = open(g).read().splitlines()
+        hdr = [h.strip() for h in lines[0].split(",")] if lines else []
+        rows = [dict(zip(hdr, [c.strip() for c in l.split(",")])) for l in lines[1:]]
+        out["gpu_max_temp_c"] = _col(rows, "temperature.gpu", max)
+        out["gpu_max_mem_mib"] = _col(rows, "memory.used", max)
+        reasons = {r.get("clocks_event_reasons.active") or r.get("clocks_throttle_reasons.active") for r in rows}
+        # 0x1 is "GPU idle"; anything else (power cap, thermal) during an arm is worth a look
+        out["gpu_throttle_reasons"] = sorted(x for x in reasons if x and x not in ("0x0000000000000000", "0x0000000000000001"))
+    rp = os.path.join(adir, f"{name}-reads.txt")
+    if os.path.isfile(rp):
+        out["tier_reads"] = open(rp).read().strip()[-400:]
+    return out
+
+
+# --------------------------------------------------------------------------------------------------- 3. summary
+
+def write_summary(plan: dict, pre: list[dict], arms: list[dict]) -> None:
+    out = plan["out"]
+    base = next((a.get("expert_ram_gib") for a in arms if a.get("expert_ram_gib") is not None), None)
+    for a in arms:
+        e = a.get("expert_ram_gib")
+        a["expert_ram_flag"] = (e is not None and base is not None and abs(e - base) > BUDGET_TOLERANCE_GIB
+                                and a.get("expert_budget_rule") == "check")
+    json.dump({"plan": {k: v for k, v in plan.items() if not k.startswith("_")}, "preflight": pre, "arms": arms},
+              open(os.path.join(out, "summary.json"), "w", encoding="utf-8"), indent=1, default=str)
+    cols = [("arm", "arm"), ("build", "build"), ("rc", "rc"), ("drivers_rc", "drivers"), ("ready_s", "ready s"),
+            ("min_available_gib", "min avail GiB"), ("peak_tree_rssanon_mib", "anon MiB"), ("peak_tree_vmlck_mib", "locked MiB"),
+            ("peak_swap_used_mib", "swap MiB"), ("tree_read_mib", "read MiB"), ("expert_ram_gib", "expert RAM GiB"),
+            ("gpu_max_temp_c", "GPU max C"), ("gpu_throttle_reasons", "throttle"), ("wall_s", "wall s")]
+    lines = ["# Local validation summary", "", f"Plan: `{plan.get('_path', '')}`. Exit codes: 0 fine, 3 the memory guard "
+             "stopped it, 4 a driver failed or timed out, 5 the server died, 6 never ready, 7 something was left running, "
+             "9 not started, 10 void (the arm's feature never started: see require_log).", "", "| " + " | ".join(c[1] for c in cols) + " |", "|" + "---|" * len(cols)]
+    for a in arms:
+        lines.append("| " + " | ".join("" if a.get(k) is None else str(a.get(k)) for k, _ in cols) + " |")
+    flagged = [a["arm"] for a in arms if a.get("expert_ram_flag")]
+    if flagged:
+        lines += ["", f"Expert RAM differs by more than {BUDGET_TOLERANCE_GIB} GiB from the first arm in: {', '.join(flagged)}. "
+                  "Compare their speed with care, or rerun with \"expert_budget\": \"from:A1\"."]
+    bad = [p for p in pre if p["status"] in ("warn", "fail")]
+    if bad:
+        lines += ["", "Checks that were not clean:", ""] + [f"- {p['check']}: {p['status']}: {p['detail']}" for p in bad]
+    lines += ["", "The drivers' own results (conctest2's files) are in each arm's folder, OUT/arms/ARM/."]
+    open(os.path.join(out, "summary.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+
+
+def validate(plan: dict, check_only: bool = False, resume: bool = False, allow_battery: bool = False,
+             force: bool = False, py: str = sys.executable, meminfo_override: dict | None = None) -> int:
+    os.makedirs(plan["out"], exist_ok=True)
+    pre = preflight(plan, allow_battery)
+    json.dump(pre, open(os.path.join(plan["out"], "preflight.json"), "w"), indent=1, default=str)
+    for p in pre:
+        print(f"  [{p['status']:4}] {p['check']}: {p['detail'] if p['status'] != 'ok' else ''}"[:200], flush=True)
+    failed = [p for p in pre if p["status"] == "fail"]
+    if failed and not force:
+        print(f"validate_local: {len(failed)} check(s) failed; nothing was started (see {plan['out']}/preflight.json)")
+        return 1
+    if check_only:
+        return 0
+    prev = {}
+    sp = os.path.join(plan["out"], "summary.json")
+    if resume and os.path.isfile(sp):
+        prev = {a["arm"]: a for a in json.load(open(sp)).get("arms", []) if a.get("rc") == 0}
+    arms_out, last_stop, base_budget = [], None, None
+    mock = plan["engine"] == "mock"
+    for arm in plan["arms"]:
+        name = arm["name"]
+        if name in prev:
+            print(f"validate_local: {name}: done before, kept (--resume)", flush=True)
+            arms_out.append(prev[name])
+        else:
+            cool = wait_cool(plan, last_stop, mock)
+            left = leftovers(plan, mock)
+            if left["processes"]:
+                kill_pids([p["pid"] for p in left["processes"]])
+            if left["gpu_apps"] or not left["port_free"]:
+                time.sleep(10)
+                left = leftovers(plan, mock)
+            if left["gpu_apps"] or not left["port_free"]:
+                rec = {"arm": name, "build": arm["build"], "rc": 9, "error": "the GPU or the port is still in use", "before": left}
+                arms_out.append(rec)
+                print(f"validate_local: {name}: not started: {rec['error']}: {left}", flush=True)
+                write_summary(plan, pre, arms_out)
+                break
+            print(f"validate_local: {name}: starting ({arm['build']})", flush=True)
+            mi = (meminfo_override or {}).get(name)
+            rec = run_one(plan, arm, base_budget, py, mi)
+            rec["cooldown"] = cool
+            rec["before"] = left
+            rec["meminfo_before"] = {k: meminfo().get(k) for k in ("MemAvailable", "SwapTotal", "SwapFree", "Cached")}
+            arms_out.append(rec)
+            last_stop = time.time()
+            print(f"validate_local: {name}: exit {rec['rc']} in {rec.get('wall_s')} s", flush=True)
+        if base_budget is None and arms_out[-1].get("expert_ram_gib") is not None:
+            base_budget = arms_out[-1]["expert_ram_gib"]
+        write_summary(plan, pre, arms_out)
+    print(f"validate_local: summary in {os.path.join(plan['out'], 'summary.md')}")
+    return 0 if all(a.get("rc") == 0 for a in arms_out) and len(arms_out) == len(plan["arms"]) else 2
+
+
+# --------------------------------------------------------------------------------------------------- dry run
+
+FAKE_SERVER = r'''
+import os, subprocess, sys, time
+mode, mark = os.environ.get("FAKE_MODE", ""), os.environ.get("FAKE_MARK", "")
+if mode == "never-ready":
+    # an "engine" in a session of its own (as serve/lifeline.py starts it), and a server that never binds
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", mark], start_new_session=True)
+    time.sleep(600)
+elif mode == "escape":
+    # a daemon that leaves the tree altogether (double fork): only the sweep by command line can find it
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork() == 0:
+            os.execv(sys.executable, [sys.executable, "-c", "import time; time.sleep(600)", mark])
+        os._exit(0)
+    os.wait()
+    os.execv(sys.executable, [sys.executable, os.environ["REAL_SERVER"]] + sys.argv[1:])
+'''
+
+
+def selftest(py: str) -> int:
+    """The orchestration against the server's mock engine: a clean arm, a hung driver, a guard trip, a server that is
+    never ready, a process that escapes the tree, a checksum mismatch; then: nothing left running, results collected."""
+    d = os.path.realpath(tempfile.mkdtemp(prefix="validate-local-"))
+    server = os.path.realpath(os.path.join(HERE, "..", "..", "terminal", "serve", "server.py"))
+    try:
+        bins = {}
+        for b in ("base", "exp"):
+            os.makedirs(os.path.join(d, "bundle", b))
+            p = os.path.join(d, "bundle", b, "strata")
+            open(p, "w").write(f"#!/bin/sh\necho fake {b}\n")
+            bins[b] = {"binary": p, "sha256": sha256(p)}
+        json.dump({"builds": bins}, open(os.path.join(d, "manifest.json"), "w"))
+        model = os.path.join(d, "model.gguf")
+        open(model, "w").write("x")
+        json.dump({"exe": "/prod/strata", "log": os.path.join(d, "prod.log"),
+                   "args": ["--model", model, "--conversation-spill-dir", "/prod/spill", "--conversation-spill-persist"]},
+                  open(os.path.join(d, "prod.json"), "w"))
+        fake = os.path.join(d, "fake_server.py")
+        open(fake, "w").write(FAKE_SERVER)
+        low = os.path.join(d, "meminfo-low")
+        open(low, "w").write("MemAvailable: 16777216 kB\n")     # 16 GiB until the driver lowers it
+        hang = f"{py} -c \"import time; time.sleep(600)\""
+        lower = f"{py} -c \"import time; open('{low}','w').write('MemAvailable: 1048576 kB\\n'); time.sleep(600)\""
+        plan = {"_path": "(selftest)", "out": os.path.join(d, "out"), "prod_config": os.path.join(d, "prod.json"),
+                "manifest": os.path.join(d, "manifest.json"), "bundle_dir": os.path.join(d, "bundle"), "server": server,
+                "engine": "mock", "port": 8097, "idle_s": 0.5, "cooldown_s": 0, "drop_caches": False, "min_disk_gib": 1,
+                "ready_timeout_s": 60, "driver_timeout_s": 30, "stop_wait_s": 10, "common_env": {"STRATA_BATCH_DECODE_SHARE": "2.0"},
+                "drivers": [f"{py} {os.path.join(HERE, 'plumbing_driver.py')} --url {{base_url}} --out {{out}}/{{arm}}-conc.jsonl"],
+                "arms": [{"name": "A1", "build": "base"},
+                         {"name": "A2", "build": "exp", "driver_timeout_s": 3, "add_args": "--x 1"},
+                         {"name": "A3", "build": "exp"},
+                         {"name": "A3v", "build": "exp", "require_log": ["strata kv-pool: ON"]},
+                         {"name": "A4", "build": "base", "server": fake, "ready_timeout_s": 4,
+                          "env": {"FAKE_MODE": "never-ready", "FAKE_MARK": "{armdir}/engine"}},
+                         {"name": "A5", "build": "base", "server": fake,
+                          "env": {"FAKE_MODE": "escape", "FAKE_MARK": "{armdir}/daemon", "REAL_SERVER": server}}]}
+        # A2 gets the hung driver after the smoke driver, A3 the driver that lowers the fake Available RAM
+        p = os.path.join(d, "plan.json")
+        json.dump({k: v for k, v in plan.items() if not k.startswith("_")}, open(p, "w"))
+        pl = load_plan(p)
+        pl["_path"] = p
+        per_arm_drivers = {"A2": [hang], "A3": [lower]}
+        orig_run_one = globals()["run_one"]
+
+        def run_one_with(plan_, arm, bb, py_, mi):
+            if arm["name"] in per_arm_drivers:
+                plan_ = dict(plan_, drivers=per_arm_drivers[arm["name"]])
+            return orig_run_one(plan_, arm, bb, py_, mi)
+
+        globals()["run_one"] = run_one_with
+        try:
+            t = time.time()
+            # force: this container may run other servers' tests; the checks themselves are asserted below
+            rc = validate(pl, py=py, force=True, meminfo_override={"A3": low})
+        finally:
+            globals()["run_one"] = orig_run_one
+        s = json.load(open(os.path.join(pl["out"], "summary.json")))
+        arms = {a["arm"]: a for a in s["arms"]}
+        got = {k: a["rc"] for k, a in arms.items()}
+        print(f"validate_local selftest: exit codes {got} in {time.time() - t:.0f} s")
+        assert rc == 2, rc
+        assert got == {"A1": 0, "A2": 4, "A3": 3, "A3v": 10, "A4": 6, "A5": 7}, got
+        assert arms["A1"]["drivers_rc"] == [0, 0], arms["A1"]
+        assert arms["A2"]["drivers_rc"] == [0, "timeout"], arms["A2"]
+        assert arms["A3"]["stopped_by"] and arms["A3"]["min_available_gib"] <= 1.0, arms["A3"]
+        assert arms["A5"]["leftovers_killed"] and "daemon" in arms["A5"]["leftovers_killed"][0]["cmd"], arms["A5"]
+        for a in ("A1", "A2", "A3"):
+            c = json.load(open(os.path.join(pl["out"], "arms", a, f"test-config-{a}.json")))
+            assert c["exe"] == os.path.join(d, "bundle", arms[a]["build"], "strata"), c["exe"]
+            sp = c["args"][c["args"].index("--conversation-spill-dir") + 1]
+            assert sp == os.path.join(pl["out"], "arms", a, "spill") and "--conversation-spill-persist" not in c["args"]
+            assert not os.path.exists(sp), "the spill folder is deleted after the arm"
+        assert json.load(open(os.path.join(pl["out"], "arms", "A2", "test-config-A2.json")))["args"][-2:] == ["--x", "1"]
+        rows = [json.loads(l) for l in open(os.path.join(pl["out"], "arms", "A1", "A1-conc.jsonl"))]
+        assert len(rows) == 4 and all(r["status"] == 200 and r["chars"] > 0 for r in rows), rows
+        assert os.path.isfile(os.path.join(pl["out"], "summary.md"))
+        time.sleep(1)
+        left = procs_matching([d + os.sep])
+        assert not left, f"left running: {left}"
+        assert port_free(8097)
+        pre = {p["check"]: p["status"] for p in json.load(open(os.path.join(pl["out"], "preflight.json")))}
+        assert pre["binary base: SHA-256"] == "ok" and pre["model files"] == "ok" and pre["driver scripts"] == "ok", pre
+        # a changed binary is caught before anything starts
+        open(os.path.join(d, "bundle", "exp", "strata"), "a").write("# changed\n")
+        assert validate(pl, py=py, check_only=True) == 1
+        pre = json.load(open(os.path.join(pl["out"], "preflight.json")))
+        assert [p["status"] for p in pre if p["check"] == "binary exp: SHA-256"] == ["fail"]
+        assert expert_ram_gib(None) is None
+        lg = os.path.join(d, "e.log")
+        open(lg, "w").write("x\nstrata generate: resident RAM mode: 12.34 GiB of experts in RAM (page-locked), 5 in the GPU cache\n")
+        assert expert_ram_gib(lg) == 12.34
+        print("validate_local selftest: PASS")
+        return 0
+    finally:
+        for p in procs_matching([d + os.sep]):
+            kill_pids([p["pid"]])
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--plan")
+    ap.add_argument("--check", action="store_true", help="run the checks only")
+    ap.add_argument("--resume", action="store_true", help="keep the arms that already finished with exit 0")
+    ap.add_argument("--allow-battery", action="store_true")
+    ap.add_argument("--force", action="store_true", help="start even when a check failed (recorded in the summary)")
+    ap.add_argument("--python", default=sys.executable, help="the Python for the tools and server.py (the server's venv)")
+    ap.add_argument("--selftest", action="store_true")
+    a = ap.parse_args()
+    if a.selftest:
+        return selftest(a.python)
+    if not a.plan:
+        ap.error("give --plan (see validate-plan.example.json)")
+    plan = load_plan(a.plan)
+    plan["_path"] = os.path.abspath(a.plan)
+    return validate(plan, a.check, a.resume, a.allow_battery, a.force, a.python)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

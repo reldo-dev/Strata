@@ -11,7 +11,7 @@ production server on another port keeps running. Exit code: the command's, or 3 
 On Linux each row also records what the process tree holds, from /proc (summed over the command and every process it
 started): RssAnon, RssFile (mapped files: the GGUF pages a prompt reads), RssShmem, VmLck and VmPin, the bytes it read
 from and wrote to storage (/proc/PID/io read_bytes and write_bytes, physical I/O, not page-cache hits), and the system's
-Cached and Dirty. That stands in for the Windows samplers of a harness (typeperf, a working-set walk) on Linux. A
+Cached, Dirty and swap in use. That stands in for the Windows samplers of a harness (typeperf, a working-set walk) on Linux. A
 cudaHostAlloc buffer is counted in RssAnon or RssShmem, depending on the driver; VmLck/VmPin show whether it is locked.
 On Windows those columns stay empty.
 
@@ -53,7 +53,7 @@ def available_gib(meminfo: str = "/proc/meminfo") -> float:
 
 TREE_KEYS = ("RssAnon", "RssFile", "RssShmem", "VmLck", "VmPin")
 COLUMNS = ["t_s", "available_gib", "cached_gib", "dirty_mib", "tree_procs"] + \
-          ["tree_" + k.lower() + "_mib" for k in TREE_KEYS] + ["tree_read_mib", "tree_write_mib"]
+          ["tree_" + k.lower() + "_mib" for k in TREE_KEYS] + ["tree_read_mib", "tree_write_mib", "swap_used_mib"]
 
 
 def _descendants(root: int) -> list[int]:
@@ -103,7 +103,7 @@ def tree_sample(root: int, meminfo: str = "/proc/meminfo") -> dict:
         with open(meminfo) as f:
             for line in f:
                 k, _, v = line.partition(":")
-                if k in ("Cached", "Dirty"):
+                if k in ("Cached", "Dirty", "SwapTotal", "SwapFree"):
                     r[k] = int(v.split()[0])
     except OSError:
         pass
@@ -115,24 +115,79 @@ def _row(t: float, a: float, s: dict) -> list[str]:
         return [f"{t:.1f}", f"{a:.3f}"] + [""] * (len(COLUMNS) - 2)
     return [f"{t:.1f}", f"{a:.3f}", f"{s.get('Cached', 0) / 2**20:.3f}", f"{s.get('Dirty', 0) / 1024:.1f}",
             str(s["procs"])] + [f"{s[k] / 1024:.1f}" for k in TREE_KEYS] + \
-           [f"{s['read'] / 2**20:.1f}", f"{s['write'] / 2**20:.1f}"]
+           [f"{s['read'] / 2**20:.1f}", f"{s['write'] / 2**20:.1f}",
+            f"{(s.get('SwapTotal', 0) - s.get('SwapFree', 0)) / 1024:.1f}"]
 
 
-def stop_tree(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
+def _start_time(pid: int) -> str | None:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def tree_snapshot(root: int) -> list[tuple[int, str]]:
+    """root and everything below it, as (pid, start time), so a later signal never hits a reused PID.
+
+    It follows the parent links, not the process group: the server starts the engine in a process group of its own
+    (serve/lifeline.py, role "engine"), so a killpg on the server's group alone would leave the engine and its RAM
+    behind."""
+    if not os.path.isdir("/proc/self"):
+        return []
+    return [(p, st) for p in _descendants(root) if (st := _start_time(p)) is not None]
+
+
+def alive(snap: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    return [(p, st) for p, st in snap if _start_time(p) == st]
+
+
+def _signal_all(snap: list[tuple[int, str]], sig: int) -> None:
+    for p, _ in alive(snap):
+        try:
+            os.kill(p, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def stop_tree(proc: subprocess.Popen, grace: float = 15.0, term_all: bool = True) -> list[tuple[int, str]]:
+    """Stop proc and every process below it: SIGTERM to its group (and, with term_all, to each process below it), up to
+    `grace` seconds, then SIGKILL to whatever is left. term_all=False leaves the engine to the server, which ends it the
+    clean way on SIGTERM; the guard uses term_all=True because memory is running out. Returns what was still alive
+    after the SIGKILL (normally nothing)."""
     if sys.platform == "win32":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
-        return
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        return []
+    snap = tree_snapshot(proc.pid)
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-        for _ in range(100):
-            if proc.poll() is not None:
-                break
-            time.sleep(0.1)
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
+    if term_all:
+        _signal_all(snap, signal.SIGTERM)
+    t = time.time()
+    while time.time() - t < grace:
+        proc.poll()
+        snap = list({*snap, *tree_snapshot(proc.pid)}) if proc.returncode is None else snap
+        if not alive(snap):
+            break
+        time.sleep(0.1)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    _signal_all(snap, signal.SIGKILL)
+    for _ in range(50):
+        proc.poll()
+        if not alive(snap):
+            break
+        time.sleep(0.1)
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        pass
+    return alive(snap)
 
 
 def guard(cmd: list[str], abort_gib: float, every: float, grace: float, csv_path: str | None,
@@ -160,7 +215,9 @@ def guard(cmd: list[str], abort_gib: float, every: float, grace: float, csv_path
                 if t - low_since >= grace:
                     print(f"mem_guard: available RAM {a:.2f} GiB under {abort_gib} GiB for {grace:.0f} s: "
                           f"stopping the run", file=sys.stderr, flush=True)
-                    stop_tree(proc)
+                    left = stop_tree(proc)
+                    if left:
+                        print(f"mem_guard: still alive after SIGKILL: {[p for p, _ in left]}", file=sys.stderr, flush=True)
                     stopped = True
                     break
             else:
@@ -185,17 +242,26 @@ def selftest() -> int:
         f.write("MemTotal: 33554432 kB\nMemAvailable: 2097152 kB\n")   # 2 GiB
     assert abs(available_gib(fake) - 2.0) < 1e-9
     # a child that would run 60 s and starts a grandchild: both must be gone after the stop
+    # The grandchild starts a session of its own (as the server does for the engine) and ignores SIGTERM: the guard
+    # must still find it by its parent link and kill it.
     t = time.time()
-    rc = guard([sys.executable, "-c", "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); time.sleep(60)"],
+    mark = os.path.join(d, "gc.pid")
+    gc = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+          f"open({mark!r},'w').write(str(os.getpid())); time.sleep(60)")
+    rc = guard([sys.executable, "-c", "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',sys.argv[1]], "
+                "start_new_session=True); time.sleep(60)", gc],
                abort_gib=3.0, every=0.1, grace=0.3, csv_path=os.path.join(d, "g.csv"), meminfo=fake)
-    assert rc == 3 and time.time() - t < 20, (rc, time.time() - t)
+    assert rc == 3 and time.time() - t < 40, (rc, time.time() - t)
+    if sys.platform == "linux":
+        gpid = int(open(mark).read())
+        assert not os.path.exists(f"/proc/{gpid}") or open(f"/proc/{gpid}/stat").read().split()[2] == "Z", "grandchild left"
     with open(fake, "w") as f:
         f.write("MemAvailable: 8388608 kB\n")   # 8 GiB: the command finishes on its own
     rc = guard([sys.executable, "-c", "raise SystemExit(7)"], abort_gib=3.0, every=0.1, grace=0.3, csv_path=None, meminfo=fake)
     assert rc == 7, rc
     # a real child that holds 256 MiB of anonymous memory and writes 64 MiB to a file: the tree columns must see both
     with open(fake, "w") as f:
-        f.write("MemAvailable: 8388608 kB\nCached: 1048576 kB\nDirty: 2048 kB\n")
+        f.write("MemAvailable: 8388608 kB\nCached: 1048576 kB\nDirty: 2048 kB\nSwapTotal: 4194304 kB\nSwapFree: 4190208 kB\n")
     blob = os.path.join(d, "blob")
     code = ("import os,time; b=bytearray(256<<20); b[::4096]=b'x'*(len(b)//4096); "
             f"f=open({blob!r},'wb'); f.write(os.urandom(64<<20)); f.flush(); os.fsync(f.fileno()); f.close(); time.sleep(2)")
@@ -209,7 +275,7 @@ def selftest() -> int:
         wrote = max(float(r["tree_write_mib"] or 0) for r in rows)
         assert anon >= 200, anon
         assert wrote >= 60 or os.environ.get("MEM_GUARD_NO_IO_ACCT"), wrote   # 0 where the kernel keeps no task I/O accounting
-        assert rows[0]["cached_gib"] == "1.000" and rows[0]["dirty_mib"] == "2.0"
+        assert rows[0]["cached_gib"] == "1.000" and rows[0]["dirty_mib"] == "2.0" and rows[0]["swap_used_mib"] == "4.0"
         print(f"mem_guard selftest: tree peak RssAnon {anon:.0f} MiB, written {wrote:.0f} MiB")
     print("mem_guard selftest: PASS")
     return 0
@@ -221,6 +287,7 @@ def main() -> int:
     ap.add_argument("--every", type=float, default=0.5)
     ap.add_argument("--grace", type=float, default=2.0)
     ap.add_argument("--csv")
+    ap.add_argument("--meminfo", default="/proc/meminfo", help="read the available RAM from this file (a dry run uses a fake one)")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args()
@@ -229,7 +296,7 @@ def main() -> int:
     cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
     if not cmd:
         ap.error("give the command after --")
-    return guard(cmd, a.abort_gib, a.every, a.grace, a.csv)
+    return guard(cmd, a.abort_gib, a.every, a.grace, a.csv, a.meminfo)
 
 
 if __name__ == "__main__":

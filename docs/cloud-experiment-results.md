@@ -1,6 +1,6 @@
 # Cloud experiment results (CPU only, no model)
 
-Date: 2026-12-09, revised the same day (E6-E9, patches 3 and 4; E10 for revision 3; E11-E12 for revision 4). Strata commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5`
+Date: 2026-12-09, revised the same day (E6-E9, patches 3 and 4; E10 for revision 3; E11-E12 for revision 4; E13-E15 for revision 5). Strata commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5`
 (2026-12-08), engine 0.1.74 in the docs (CMake says 0.1.78); production on the reference computer is 0.1.76.
 
 Every experiment here ran in a cloud container with no GPU and no model weights. The container had 4 CPU cores and 15 GiB of RAM,
@@ -30,6 +30,7 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E9 | Patch application from the base commit (revision 2) | the commands in the validation plan, R1 | All four apply to `3c18849` in a fresh clone; `git am` and cherry-pick give the same tree | Real run, fresh clone |
 | E11 | CUDA compile for SM 8.9 without a GPU (revision 4) | `strata` of `3c18849` and of the stack, CUDA 12.9; the two wrapped lend tests | Both compile and link with no error and no new warning; both lend tests build against the real toolkit and pass on the CPU | Real run, compile only |
 | E12 | CUDA compile of the three upstream branches (revision 4) | `strata` of `exp/batch-itl-target`, `exp/kv-host-lazy`, `exp/kv-pool` | All three compile and link beside a fresh unmodified build, settings match, no new warning | Real run, compile only |
+| E13 | The orchestration against the mock engine (revision 5) | `validate_local.py`, `run_arm.py`, `mem_guard.py`, the server with `--engine mock` | A clean arm, a hung driver, a guard stop, a void arm, a server never ready and an escaped daemon each end with the expected exit code and nothing left running. A guard stop used to leave the server and engine running; fixed. | Real run, CPU, mock engine |
 | E10 | An unmodified and an experimental build from one commit (revision 3) | `build_pair.py` on `3c18849` and `exp/stack-3c18849` | Same settings, both build; the conversation cache test passes 14,408 checks unmodified and 14,422 with the patches | Real run, CPU |
 
 ## E0. The CPU test preset
@@ -454,6 +455,42 @@ alone (`--exp itl=exp/batch-itl-target --exp kvlazy=exp/kv-host-lazy --exp kvpoo
   launcher). Programs are only compared within one `build_pair.py` run.
 
 Compile only: no kernel ran, and the lazy K/V's Linux-only code compiled because this is Linux. Windows builds were not tried.
+
+## E13. The whole orchestration against the mock engine (revision 5)
+
+What it checks: that `validate_local.py` (checks, then every arm, then the summary) handles the failures a long laptop run can
+meet, and leaves nothing running. It runs the real `run_arm.py`, `mem_guard.py`, `safe_test_config.py`, `plumbing_driver.py`
+and the real `terminal/serve/server.py` with `--engine mock`. Only the engine and `conctest2.py` are stand-ins.
+
+```sh
+python -m venv tv && tv/bin/pip install -r terminal/requirements.txt
+tv/bin/python docs/cloud-experiments/validate_local.py --selftest --python tv/bin/python
+tv/bin/python docs/cloud-experiments/run_arm.py --selftest
+python3 docs/cloud-experiments/mem_guard.py --selftest
+```
+
+| Arm in the dry run | What it does | Expected and got |
+|---|---|---|
+| A1 | The plumbing check, then a second driver; 4 requests from 2 users, streamed and not | exit 0; drivers 0, 0; 4 of 4 answered |
+| A2 | A driver that hangs; a 3 s driver limit | exit 4; the driver recorded as "timeout"; nothing left |
+| A3 | A driver that lowers the (fake) available RAM to 1 GiB | exit 3: the guard stopped the tree; lowest available 1.0 GiB in the summary |
+| A3v | An arm that requires "strata kv-pool: ON", which the mock never prints | exit 10, void |
+| A4 | A server that never binds, with an "engine" in a session of its own | exit 6 after the 4 s limit; the "engine" is gone |
+| A5 | A server that leaves a double-forked daemon behind, outside the tree | exit 7; the sweep by command line found and killed it |
+| then | One engine file changed after the run | the check step fails on its SHA-256 and starts nothing (exit 1) |
+
+Every arm had its own test config, with the bundle's engine, the arm's own spill folder (gone after the arm) and no
+`--conversation-spill-persist`. After the run no process with the test folder in its command line was left, and the port was free.
+The dry run takes about 40 s.
+
+One fault was found by reading the server and then reproduced: the guard used to stop only its child's process group. The
+server starts the engine in a group of its own (`terminal/serve/lifeline.py`), `run_arm.py` started the server in a session of
+its own, and `run_arm.py` died on SIGTERM without its cleanup. On the laptop a guard stop would have left the server and the
+engine running with their memory. With the old `mem_guard.py`, a child in its own session was still alive after the stop
+(reproduced here). Both tools now stop the whole tree by parent links, and `run_arm.py` cleans up on SIGTERM; `mem_guard.py
+--selftest` has the case (a grandchild in its own session that ignores SIGTERM).
+
+Real run, CPU, mock engine. It shows the plumbing works; it measures nothing.
 
 ## Patch 3: one-GPU lend reservation (revision 2)
 

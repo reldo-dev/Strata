@@ -168,6 +168,20 @@ Limits: the stubs are not CUDA. A test that depends on device behaviour (streams
 driver) is not covered. The link ignores unresolved symbols, so a test that reaches an unstubbed call crashes rather than fails
 to link. Use it to run the existing wrapped tests and to check host code before a real GPU build, not instead of one.
 
+## The laptop run's harness (revision 5)
+
+Nothing new was built to simulate the engine. The laptop run is put together from what exists:
+- **The server's own mock engine** (`terminal/serve/server.py --engine mock`) stands in for the engine in the dry run of the
+  whole orchestration (cloud results, E13). The real server, the real `run_arm.py` and `mem_guard.py` run; only the engine and
+  `conctest2.py` are replaced.
+- **The fake batched engine** in `terminal/serve/test_parallel.py` (it speaks the engine's GEN/BGEN/BT/BDONE protocol) is
+  reused for the server side of #8908 (E15).
+- **The `--wrap` link pattern** of the engine's own GPU-build policy tests (`engine/cmake/strata_gpu_engine.cmake`) is reused to
+  run #8908's `KvPoolManager` on a CPU with failure injection and sanitizers (E15).
+
+`docs/cloud-experiments/validate_local.py` runs the checks, the arms and the summary in one command (plan, "The single command").
+Its `--selftest` is the dry run: about 40 s, the server's requirements in a venv, no GPU.
+
 ## 5. Not verified
 
 - A GPU configure with patch 2 and `STRATA_BUILD_TESTS=ON` (the `strata` target alone compiled in the cloud, E11).

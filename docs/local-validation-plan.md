@@ -1,15 +1,106 @@
-# Local validation plan (revision 4, for the reference computer)
+# Local validation plan (revision 5, for the reference computer)
 
 Date: 2026-12-09. Foundation: upstream `Niko1221/Strata` main at `3c18849d1ec6a9d737c05a691b0f339f502da6e5`, pinned.
 
-Revision 4 reconciles the plan with the three reports from the reference computer: the technical handoff, the parallel-slots
-test of 2026-12-08 and the memory investigation of the same evening. They are not in the repository. Numbers taken from them
-are marked "(report)". Where they already answer a question, the plan reuses the answer instead of running it again.
+Revision 5 makes the local run one command. The engines are built in the cloud and kept as a checked bundle. One script checks
+the computer, runs every arm with the memory guard, and writes one summary. The script was dry-run here against the server's mock
+engine, including the failure cases. Revision 4's arms, decisions and reuse of the reports are unchanged.
 
-The method is revision 3's. Every comparison is between engines built here from one commit with the same compiler, the same
-CMake settings, the same model and the same workloads: an **unmodified** build of the foundation, and **experimental** builds
-of the foundation plus one change each. The installed engine is not touched. Production 0.1.76 is the historical reference
-only, and nothing is backported to it.
+Revision 4 reconciled the plan with the three reports from the reference computer: the technical handoff, the parallel-slots test
+of 2026-12-08 and the memory investigation of the same evening. They are not in the repository. Numbers taken from them are marked
+"(report)". Where they already answer a question, the plan reuses the answer instead of running it again.
+
+The method is revision 3's. Every comparison is between engines built from one commit with the same compiler, the same CMake
+settings, the same model and the same workloads: an **unmodified** build of the foundation, and **experimental** builds of the
+foundation plus one change each. The installed engine is not touched. Production 0.1.76 is the historical reference only, and
+nothing is backported to it.
+
+## The single command
+
+On the laptop, with Ubuntu 24.04 and the NVIDIA driver installed, production stopped (`strata launch --stop`) and the charger
+plugged in:
+
+```sh
+sh fetch_bundle.sh                       # once: download, check every SHA-256, unpack, make the server's venv
+B=~/strata-validation/strata-validation-3c18849
+sh $B/tools/run_validation.sh $CFG2 $CONC --check   # the checks only; nothing starts
+sh $B/tools/run_validation.sh $CFG2 $CONC           # every arm, then $OUT/summary.md
+```
+
+`fetch_bundle.sh` is in the bundle and on the docs branch (`docs/cloud-experiments/fetch_bundle.sh`). It needs `gh` logged in
+with access to the fork (the release is a draft, which only the fork's collaborators see), and `python3-venv`
+(`sudo apt install python3-venv`). `$CFG2` is the candidate's run config, only read. `$CONC` is `conctest2.py`, run unchanged.
+Its options are not known here: if they are not `--url URL --out PREFIX`, edit the `"drivers"` line of the plan file
+(`tools/validate-plan.example.json`) once. If a run stops halfway, the same command with `--resume` keeps the arms that finished
+cleanly.
+
+What the bundle holds (cloud results, E14):
+
+| Part | What it is |
+|---|---|
+| `base/`, `stack/`, `itl/`, `kvlazy/`, `kvpool/` | The five engines (`strata`), built here from their commits by one `build_pair.py` run with the release settings for SM 8.9 and CUDA 12.9. The library path is set to the bundle's `lib/`. |
+| `lib/` | The CUDA runtime libraries the engines load: `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` (12.9). The driver's `libcuda.so.1` comes with the NVIDIA driver. |
+| `runtime-lock.txt` | The toolkit's exact conda-forge packages with their MD5s, to install the same libraries or the whole toolkit again. |
+| `src/NAME/terminal/` | The server of each build's commit. Arm A6 runs the K/V pool's own server. |
+| `tools/` | `validate_local.py` and the tools it runs, the plan file, `fetch_bundle.sh`, `run_validation.sh`. |
+| `manifest.json`, `build-manifest.json`, `SHA256SUMS` | Commits, trees, compiler and toolkit versions, both SHA-256s of each engine (as built and as bundled), the library check, and a checksum for every file. |
+
+**Ubuntu 24.04.** The engines need at most `GLIBC_2.38` and `GLIBCXX_3.4.32`; Ubuntu 24.04 has glibc 2.39 and `GLIBCXX_3.4.33`.
+The bundled CUDA libraries need at most `GLIBC_2.27`. `ldd` in a clean environment finds every library in `lib/` or a system
+folder, and `strata --geometry` runs and prints `q4_lite` for each engine (checked in this Ubuntu 24.04.5 container, without a
+GPU). **The driver:** 525.60.13 or newer runs these engines (CUDA 12 minor version compatibility; the engines carry real SM 8.9
+code, no PTX); 575.51.03 or newer is the driver that ships with CUDA 12.9. The check step refuses an older driver and warns
+between the two.
+
+### What `validate_local.py` does
+
+1. **Checks** (written to `$OUT/preflight.json`; a failed one stops the run before any engine starts): each engine's SHA-256
+   against the manifest, `ldd`, `--geometry`; `nvidia-smi`, the driver version, no other process on the GPU, GPU memory in use;
+   port 8090 free and no other `strata` engine or server running; mains power; the model files and `conctest2.py` exist; disk
+   space; and, recorded, the CPU governor, the platform profile, swap in use, the OS, kernel and glibc, and whether `sudo -n`
+   can drop the page cache.
+2. **Each arm** in its own folder `$OUT/arms/ARM`, after the cooldown: its own test config (made by `safe_test_config.py` from
+   `$CFG2`), log and spill folder; `mem_guard.py` around `run_arm.py`; first a short plumbing check
+   (`plumbing_driver.py`, not a benchmark), then `conctest2.py`; `nvidia-smi` sampled every second. Afterwards it sweeps
+   leftovers and deletes the arm's spill folder.
+3. **The summary**, `$OUT/summary.md` and `summary.json`: per arm the exit code, each driver's exit code, the time to ready, the
+   lowest available RAM, the process tree's peak anonymous and locked memory, swap, physical reads, the expert RAM the engine
+   took, the GPU's peak temperature and any throttle reason, and the wall time. `conctest2.py`'s own files are in each arm's
+   folder, with the engine log, `tier_reads.py`'s output and the memory and GPU CSVs.
+
+Exit codes per arm: 0 fine; 3 the memory guard stopped it; 4 a driver failed or timed out; 5 the server died; 6 it was never
+ready; 7 something was left running and had to be killed; 9 not started; 10 void (the arm's feature never started).
+
+### Confounders fixed in revision 5
+
+| Confounder | Before | Now |
+|---|---|---|
+| A memory-guard stop left the server and the engine running | The guard killed its child's process group. The server runs in a session of its own and starts the engine in a group of its own (`terminal/serve/lifeline.py`), and `run_arm.py` died on SIGTERM without cleaning up. Reproduced here with the old `mem_guard.py`: a child in its own session survived the stop. | The guard and `run_arm.py` follow parent links and stop the whole tree; `run_arm.py` catches SIGTERM and stops the server first. Tested: a grandchild in its own session that ignores SIGTERM is gone after the stop. |
+| One spill folder for every arm | An arm could adopt conversations an earlier arm spilled. | One per arm, emptied before the start (only inside `$OUT`), deleted after; its size is recorded. |
+| One log for arms that share a config (A2, A7) | The second arm's log copy held both. | One config and log per arm; an existing log is moved aside first. |
+| The expert RAM copy moves with free RAM | It is Available RAM minus the headroom when the engine pins it. | Recorded for every arm from the engine's "resident RAM mode" line; an arm more than 0.25 GiB from A1's is flagged. A5 uses A1's value as `--resident-budget-gib` (`"expert_budget": "from:A1"`); any arm, or the whole plan, can. |
+| Heat | Arms ran back to back. | 120 s cooldown and the GPU at 50 °C or below before each arm; temperature, clocks, power and throttle reasons every second. |
+| Battery | Not checked. | On battery the check fails (override: `--allow-battery`). |
+| Production or an earlier arm still running | Not checked. | Checked before every arm: no process from an arm folder, port free, nothing on the GPU. |
+| A hung driver | Waited for ever. | A time limit per driver (2 hours by default); the driver and everything it started are stopped. |
+| A feature that falls back quietly | The kv-pool arm without CUDA VMM would have measured the default path. | A5 and A6 must print their start line ("lazy host K/V pinned to", "strata kv-pool: ON"), or the arm is void (exit 10). |
+| A changed or partly copied engine | Not checked. | SHA-256 against the manifest before anything starts. |
+| A warm page cache | `--drop-caches` failed quietly without root. | `run_validation.sh` asks for `sudo` once at the start; every arm records whether the cache was dropped. |
+| Swap | Not recorded. | In every memory sample; a check warns above 512 MiB in use at the start. |
+
+Left as they are, and recorded: the order of the arms (add `{"name": "A1-end", "build": "base"}` as the last arm to see drift,
+one more load), the CPU governor and the platform profile (setting them changes the machine), and other programs on the desktop.
+
+### What needs the laptop's GPU, and what is done
+
+| Done in the cloud, no GPU (not repeated on the laptop) | Needs the reference computer's GPU |
+|---|---|
+| The five engines compile for SM 8.9 with CUDA 12.9, settings match (E11, E12, E14) | Every arm, A1-A7: speed, memory, file reads, `conctest2.py`'s quality probes |
+| The CPU tests of each branch and the wrapped lend tests (E9-E12) | Whether CUDA VMM works under the Linux driver: A6's "strata kv-pool: ON" |
+| The K/V pool's policy code under failure injection, random sequences and sanitizers (E15) | The K/V pool's real allocation failures, slab exhaustion and preemption at real sizes (A6) |
+| The server's K/V pool handling against a fake engine (E15) | Lazy host K/V growing with `cudaHostRegister`, and its failure path (A5) |
+| The orchestration against the mock engine: guard stop, hung driver, never ready, an escaped process, a changed binary, a void arm (E13) | The driver and runtime pair loading a model (the check step runs `--geometry`, which does not touch the GPU) |
+| The bundle's libraries and symbol versions against Ubuntu 24.04 (E14) | The CUDA parity tests that need a device (`STRATA_BUILD_TESTS=ON` with CUDA) |
 
 ## The reference computer and its configuration (report)
 
@@ -71,147 +162,95 @@ checks that once. If it does not, record it: then the old numbers no longer desc
 numbers replace them.
 
 The foundation moves only on purpose. To move it, run `git ls-remote https://github.com/Niko1221/Strata refs/heads/main`,
-rebase the per-patch branches onto the new commit, rebuild **both** engines from it (R2), and repeat the runs whose decision
+rebase the per-patch branches onto the new commit, rebuild every engine from it (one `build_pair.py` run, as the bundle was made), and repeat the runs whose decision
 depends on the changed files. Never compare an experimental build against an unmodified build of a different commit.
 
 ## Rules for every run
 
 **Preserve production.**
-- Build both test engines in their own worktrees and build folders (R1). Do not replace the installed `strata.exe`, and do not
-  write into the app's folders.
-- Run every test from a test copy of the config, never from `$CFG` itself. `docs/cloud-experiments/safe_test_config.py` makes
-  it and prints each change. The server would otherwise have every test engine write its learned expert profile over
-  production's when it quits (`expert_profile_save`, `terminal/serve/server_parts/engines.py:903-915`). A test would also
-  adopt or evict production's spilled conversations. The copy turns both off and keeps every other setting.
-- The benchmark tools use port 8090 and write their own config copies to the temp folder (`ab_engine.py`, `ab_<arm>.json`).
+- The engines come from the bundle. Nothing is built or installed into the app's folders, and the installed `strata` is not
+  replaced.
+- Every arm runs from a test copy of the config, never from `$CFG2` itself (`safe_test_config.py`, called for each arm). The
+  server would otherwise have every test engine write its learned expert profile over production's when it quits
+  (`expert_profile_save`, `terminal/serve/server_parts/engines.py:903-915`). A test would also adopt or evict production's spilled
+  conversations. The copy turns both off and keeps every other setting.
 - One 8 GB GPU cannot hold two servers. Note what `strata launch --status` prints, stop production with `strata launch --stop`,
-  and start it again the same way when you finish.
+  and start it again the same way when you finish. The check step refuses to start while another engine runs.
 
 **Compare like with like.**
-- Every engine comes from `build_pair.py` (R2). It refuses to finish if the two builds differ in compiler, compiler version,
-  build type, CUDA architectures, flags, generator or geometry, or if a worktree has local changes. Keep its `manifest.json`
-  with the results.
+- Every engine comes from one `build_pair.py` run, which refuses to finish if any build differs from the unmodified one in
+  compiler, compiler version, build type, CUDA architectures, flags, generator or geometry, or if a worktree has local changes.
+  Its manifest is in the bundle.
 - Every arm uses the same test config, the same model files, the same `conctest2.py` with the same scenario order, and a cold
-  start (`run_arm.py --drop-caches`). An arm changes exactly one thing from its comparison arm: the program, or one setting.
+  start. An arm changes exactly one thing from its comparison arm: the program, or one setting.
 - The engine reads every setting the arms change once, at start (`STRATA_SINGLE_LEND_RESERVE`, `STRATA_RECURRENT_ACCOUNT`,
   `STRATA_BATCH_ITL_TARGET_MS`, `STRATA_SLOT_CKPT_MOVE`, `--prefill`, `--prompt-cache`). So each arm is one start, and two arms
   never share one.
 
 **Stay inside the memory you have.**
-- Run each arm under `docs/cloud-experiments/mem_guard.py --abort-gib 3.0`. It samples every 0.5 s, writes a CSV and stops the
-  whole test process tree (runner, server, engine, `conctest2.py`) after 2 s under 3.0 GiB. On Linux each row also has the
-  tree's anonymous, file-mapped, shared, locked and pinned memory, its physical reads and writes, and the system's page cache
-  and dirty pages. On Ubuntu those columns replace `conctest2.py`'s Windows samplers (typeperf, `memmap.py`).
+- Every arm runs under `mem_guard.py --abort-gib 3.0`. It samples every 0.5 s, writes a CSV and stops the whole test process
+  tree (runner, server, engine, `conctest2.py`) after 2 s under 3.0 GiB. Each row also has the tree's anonymous, file-mapped,
+  shared, locked and pinned memory, its physical reads and writes, the system's page cache, dirty pages and swap in use. On
+  Ubuntu those columns replace `conctest2.py`'s Windows samplers (typeperf, `memmap.py`).
 - The test configs raise `--conversation-cache-min-free-mib` from your 1024 to 4096. The engine then refuses or spills a park
   before the guard has to stop the run: the 658 MB park plus a spill image held at the same time need about 1.3 GB above
   the guard. Keep `conctest2.py`'s own watchdog too, at its own thresholds.
-- Keep the 16 GiB spill cap. The test copy points the spill folder into `$OUT/spill`.
+- Keep the 16 GiB spill cap. Each arm's spill folder is under its own folder in `$OUT`.
 - Run with the computer as in your phase 2 (WSL or other large programs off) first. Phase 3 conditions (the 2.5 GB VM running)
   come last, and only for the arm that wins.
 
-Placeholders:
+## Without the bundle (fallback)
 
-| Placeholder | What to put there |
-|---|---|
-| `$CFG2` | The candidate's run config (`strata-qwen4-gsq3-2x64k-k8v4-park-ds2-p2048.json` in your report) |
-| `$REPO` | A clone of the authorized fork, for example `~/strata-src` |
-| `$PAIR` | The folder `build_pair.py` writes to, for example `~/strata-pair` |
-| `$BASE`, `$EXPE` | The unmodified and the experimental engine: `$PAIR/build-base/strata`, `$PAIR/build-exp/strata` |
-| `$PY` | A Python with `terminal/requirements.txt` installed |
-| `$OUT` | A folder for results, outside the app's folders |
-| `$TOOLS` | The plan's scripts, taken from the docs branch in R1: `~/strata-tools/docs/cloud-experiments` |
-| `$CONC` | Your `conctest2.py` command, pointed at `{base_url}` (the test server, port 8090) and writing under `{out}` |
-
-## R1. Get the branches and the scripts (no GPU, 5 minutes)
+If the release cannot be used, build the same engines on the laptop and point the plan at them. Every step below is what the
+bundle already did in the cloud.
 
 ```sh
-git clone https://github.com/reldo-dev/Strata $REPO            # or reuse a clone
-cd $REPO
-git fetch origin main claude/local-inference-runtime-0euzj5 exp/stack-3c18849 \
-    exp/batch-itl-target exp/kv-host-lazy exp/kv-pool         # updates origin/<name> for each
-mkdir -p ~/strata-tools
-git archive origin/claude/local-inference-runtime-0euzj5 docs/cloud-experiments docs/experimental-patches | tar -x -C ~/strata-tools
+git clone https://github.com/reldo-dev/Strata $REPO && cd $REPO
+git fetch origin claude/local-inference-runtime-0euzj5 exp/stack-3c18849 exp/batch-itl-target exp/kv-host-lazy exp/kv-pool
+git archive origin/claude/local-inference-runtime-0euzj5 docs/cloud-experiments | tar -x -C ~/strata-tools
 TOOLS=~/strata-tools/docs/cloud-experiments
-git log --oneline 3c18849d1ec6a9d737c05a691b0f339f502da6e5..origin/exp/stack-3c18849   # the four "[Engine] …" commits
-git rev-parse origin/exp/stack-3c18849^{tree}   # a167601ae9aed82711a1b9e41bac7be37adc3c1a, the tree tested in the cloud
-```
-
-| Branch | What it is | Default path | Checked in the cloud |
-|---|---|---|---|
-| `exp/stack-3c18849` | Our four patches: a refused park keeps the older copy (1), five more CPU tests (2), `STRATA_SINGLE_LEND_RESERVE` (3), `STRATA_RECURRENT_ACCOUNT` (4) | Patch 1 changes `put()`'s order when a park is refused; 3 and 4 change nothing when unset | CPU tests; CUDA compile for SM 8.9 (cloud results, E11) |
-| `exp/batch-itl-target` | Upstream #9041 unchanged: `STRATA_BATCH_ITL_TARGET_MS` | unchanged when unset (static) | CPU tests (208, 0 failed), `batch_read_test`; CUDA compile (E12) |
-| `exp/kv-host-lazy` | Upstream #8712's lazy host K/V only (`STRATA_KV_HOST_LAZY`, Linux): three commits cherry-picked from #8860 with `-x` | no default-on change found (static); not byte-identical | CPU tests (209, 0 failed, `kv_lazy_test`); CUDA compile (E12) |
-| `exp/kv-pool` | Upstream #8908 unchanged: `--kv-pool` / `STRATA_KV_POOL` | no default-on change found (static); not byte-identical | CPU tests (208, 0 failed; it adds none); CUDA compile (E12) |
-
-Each branch is one change on `3c18849`. They are never combined here: an arm measures one of them against the unmodified build.
-The `.patch` files on the docs branch give the stack's tree without the branch (cloud results, E9).
-
-## R2. Build the engines (no GPU; on the laptop about as long as one release build)
-
-One `build_pair.py` run builds the unmodified engine once and every experimental one with the same arguments: the release build's
-(`tools/packaging/build_cuda_windows.py`, `configure_args`), with the shape and only this card's architecture. The cloud already
-compiled the unmodified tree, the stack and the three upstream branches with these arguments and CUDA 12.9 (cloud results,
-E11 and E12), so a compile error on the laptop would point at the local toolkit, not at the code. About 5 minutes per
-engine on 4 cloud cores.
-
-```sh
 $PY $TOOLS/build_pair.py --repo $REPO --out $PAIR --base 3c18849d1ec6a9d737c05a691b0f339f502da6e5 \
     --exp stack=origin/exp/stack-3c18849 --exp itl=origin/exp/batch-itl-target \
     --exp kvlazy=origin/exp/kv-host-lazy --exp kvpool=origin/exp/kv-pool --target strata \
     --cmake-arg=-GNinja --cmake-arg=-DCMAKE_BUILD_TYPE=Release --cmake-arg=-DSTRATA_ENABLE_CUDA=ON \
     --cmake-arg=-DSTRATA_BUILD_TESTS=OFF --cmake-arg=-DSTRATA_NATIVE_EXPERTS=ON --cmake-arg=-DSTRATA_PORTABLE=ON \
     --cmake-arg=-DSTRATA_GEOMETRY=q4_lite --cmake-arg=-DCMAKE_CUDA_ARCHITECTURES=89-real
-for e in base stack itl kvlazy kvpool; do $PAIR/build-$e/strata --geometry; done   # each must name q4_lite
 ```
 
-The engines are `$PAIR/build-<name>/strata`. `build_pair.py` exits 2, and says why, if any build's settings differ from the
-unmodified one or a worktree has local changes. Build only the engines you will run: drop an `--exp` and add it later (the
-script reuses what is built).
+Then, in a copy of `$TOOLS/validate-plan.example.json`: drop `"bundle_dir"`, set `"manifest"` to `$PAIR/manifest.json` (the
+engines are then the manifest's `build-NAME/strata`), and set `"server"` to `$PAIR/src-base/terminal/serve/server.py` and A6's to
+`$PAIR/src-kvpool/terminal/serve/server.py`. Run `$PY $TOOLS/validate_local.py --plan THAT.json --python $PY`. About 5 minutes per
+engine on 4 cloud cores; `docs/cloud-experiments/cuda-compile/cloud_cuda_compile.sh` installs the same CUDA 12.9 without root.
 
-CPU checks of the stack (as in revision 3; the stack's numbers here: 214 tests, 0 failed, 3 skipped):
+The pieces also run by hand, one arm at a time, as in revision 4: `safe_test_config.py`, then `mem_guard.py -- run_arm.py`
+(`run_arm.py --help` lists `--driver-timeout`, `--fresh-spill` and `--stop-wait`).
 
-```sh
-cd $PAIR/src-stack/engine && cmake --preset cpu-check && cmake --build --preset cpu-check && ctest --preset cpu-check
-cd $PAIR/src-stack && python tools/check
-```
+Placeholders:
 
-## R3. Make the test configs (no model load, 2 minutes)
+| Placeholder | What to put there |
+|---|---|
+| `$CFG2` | The candidate's run config (`strata-qwen4-gsq3-2x64k-k8v4-park-ds2-p2048.json` in your report) |
+| `$CONC` | Your `conctest2.py` |
+| `$OUT` | A folder for results, outside the app's folders (`run_validation.sh` picks `~/strata-validation/results-DATE`) |
+| `$PY` | A Python with `terminal/requirements.txt` installed (`fetch_bundle.sh` makes `~/strata-validation/venv`) |
+| `$REPO`, `$PAIR`, `$TOOLS` | Only for the fallback: a clone of the fork, `build_pair.py`'s folder, the scripts |
 
-```sh
-for e in base stack itl kvlazy kvpool; do
-  $PY $TOOLS/safe_test_config.py $CFG2 $OUT --exe $PAIR/build-$e/strata --name $e
-done
-$PY $TOOLS/safe_test_config.py $CFG2 $OUT --exe $PAIR/build-stack/strata --name stack-p4096 --add-args "--prefill 4096"
-```
+## The arms (one cold start each; every `conctest2.py` scenario in each start)
 
-Each config is the candidate's, with one engine named, the floor at 4096, the spill folder and log under `$OUT`, port 8090, and
-no profile save. Check what each printed. A5 and A6 need their own flag or variable (the arms table); add it with `--add-args`
-or `--env` as the table says. Make A5's config after A1 has run: it needs the RAM budget A1's log printed.
+The plan file lists them (`tools/validate-plan.example.json`). Every arm keeps `STRATA_BATCH_DECODE_SHARE=2.0` and
+`STRATA_RESIDENT_HEADROOM_GIB=7`, as the candidate does. A7 and A3b are conditional: put them in a second plan file, with the same
+`$OUT`, when their condition holds.
 
-## R4. The arms (one cold start each; every `conctest2.py` scenario in each start)
-
-One command per arm. `run_arm.py` drops the page cache (needs `sudo`), starts the server with the arm's config, runs your
-`conctest2.py` unchanged, waits 60 s idle, stops the server, and keeps the engine log, the file reads per request and a record of
-the run. `mem_guard.py` around it samples the whole process tree and stops it under 3.0 GiB available.
-
-```sh
-A=A1; CFGF=$OUT/test-config-base.json
-$PY $TOOLS/mem_guard.py --abort-gib 3.0 --csv $OUT/$A-mem.csv -- \
-  $PY $TOOLS/run_arm.py --arm $A --config $CFGF --server $PAIR/src-base/terminal/serve/server.py --out $OUT \
-    --drop-caches --env STRATA_BATCH_DECODE_SHARE=2.0 --env STRATA_RESIDENT_HEADROOM_GIB=7 \
-    --driver "$CONC"
-```
-
-| Arm | Engine | Config and extra settings | Compared with | Question |
+| Arm | Engine | Extra settings (the plan file) | Compared with | Question |
 |---|---|---|---|---|
-| **A1** | base | `test-config-base.json` | the report's candidate runs (once) | The reference on Ubuntu. Same shape as the report's 2048 runs? |
-| **A2** | stack | `test-config-stack.json`, `STRATA_RECURRENT_ACCOUNT=1` | A1 | The patches' default path (only refused parks may differ), and who holds the recurrent-state blocks |
-| **A3** | stack | `test-config-stack-p4096.json`, `STRATA_SINGLE_LEND_RESERVE=full`, `STRATA_RECURRENT_ACCOUNT=1` | A1 | Does the reservation give 4096's prompt speed with 2048's reads and RAM? What does decode lose? |
-| A4 | itl | `test-config-itl.json`, `STRATA_BATCH_ITL_TARGET_MS=150` | A1 | S2: the chat's p95 and longest gap, gaps over 1 s and 0.5 s, its tok/s, and the 42K document's TTFT; S3 is the control (nothing decodes there, so no change is expected). With `--batch 2` the floor is 1,024 tokens, so 150 ms means "1,024-token pieces while a slot decodes". Count the "busy lend cap" lines. |
-| A5 | kvlazy | `test-config-kvlazy.json` with `--add-args "--resident-budget-gib G"`, G = the RAM budget A1's log printed; `STRATA_KV_HOST_LAZY=1` | A1 | Pinned host K/V ("lazy host K/V pinned to N cells"), lowest available RAM, the tree's RssAnon/RssShmem, and any "the K/V cannot grow" (it stops the engine). Without the fixed budget the expert copy takes the room the lazy K/V leaves (architecture review), and the arm would measure that instead. Linux only. |
-| A6 | kvpool | `test-config-kvpool.json`; `STRATA_KV_POOL=1`, `STRATA_KV_POOL_TOKENS=131072`; server from `$PAIR/src-kvpool/terminal/serve/server.py` | A1 | First check the start: the pool is live only if the engine's ready line names `kvpool` (no CUDA VMM means a fallback, and the arm is void). Then: pinned host K/V, the expert cache's slot count, S3's pause of the running job when the chat is admitted, re-reads from preemption or a dropped idle slot (S1-S4), "kvpool full" errors, lowest available RAM. It also changes speed settings, so read it as a package. |
-| A7 (if A2 says so) | stack | `test-config-stack.json` plus `--add-args "--prompt-cache 3"`, `STRATA_SLOT_CKPT_MOVE=1`, `STRATA_RECURRENT_ACCOUNT=1` | A2 | Do the existing settings bound the slot chains? If yes, confirm once on base |
-| A3b (if A3 wins) | base | `--add-args "--prefill 4096"` | A3 | Is it the reservation, and not the Linux page cache, that removed the reads? |
+| **A1** | base | none | the report's candidate runs (once) | The reference on Ubuntu. Same shape as the report's 2048 runs? |
+| **A2** | stack | `STRATA_RECURRENT_ACCOUNT=1` | A1 | The patches' default path (only refused parks may differ), and who holds the recurrent-state blocks |
+| **A3** | stack | `--prefill 4096`, `STRATA_SINGLE_LEND_RESERVE=full`, `STRATA_RECURRENT_ACCOUNT=1` | A1 | Does the reservation give 4096's prompt speed with 2048's reads and RAM? What does decode lose? |
+| A4 | itl | `STRATA_BATCH_ITL_TARGET_MS=150` | A1 | S2: the chat's p95 and longest gap, gaps over 1 s and 0.5 s, its tok/s, and the 42K document's TTFT; S3 is the control (nothing decodes there, so no change is expected). With `--batch 2` the floor is 1,024 tokens, so 150 ms means "1,024-token pieces while a slot decodes". Count the "busy lend cap" lines. |
+| A5 | kvlazy | `STRATA_KV_HOST_LAZY=1`; `--resident-budget-gib` set to the expert RAM A1's log printed (`"expert_budget": "from:A1"`); void without "lazy host K/V pinned to" | A1 | Pinned host K/V ("lazy host K/V pinned to N cells"), lowest available RAM, the tree's RssAnon/RssShmem, and any "the K/V cannot grow" (it stops the engine). Without the fixed budget the expert copy takes the room the lazy K/V leaves (architecture review), and the arm would measure that instead. Linux only. |
+| A6 | kvpool | `STRATA_KV_POOL=1`, `STRATA_KV_POOL_TOKENS=131072`; the K/V pool's own server (`src/kvpool/`); void without "strata kv-pool: ON" | A1 | The pool is live only if the engine prints "strata kv-pool: ON" (no CUDA VMM means a fallback to standard K/V; the script then marks the arm void). Then: pinned host K/V, the expert cache's slot count, S3's pause of the running job when the chat is admitted, re-reads from preemption or a dropped idle slot (S1-S4), "kvpool full" errors, lowest available RAM. It also changes speed settings, so read it as a package. |
+| A7 (if A2 says so) | stack | `--prompt-cache 3`, `STRATA_SLOT_CKPT_MOVE=1`, `STRATA_RECURRENT_ACCOUNT=1` | A2 | Do the existing settings bound the slot chains? If yes, confirm once on base |
+| A3b (if A3 wins) | base | `--prefill 4096` | A3 | Is it the reservation, and not the Linux page cache, that removed the reads? |
 
 A1-A3 are the minimum: three loads. A4-A6 are one load each; their branches were read in depth (architecture review,
 "Revision 4: the three upstream changes"). A7 and A3b run only on the
@@ -226,9 +265,10 @@ the engine reads them once.
 Record per arm:
 - From `conctest2.py`: TTFT, per-user and aggregate tok/s, inter-token p50/p95/max and gaps over 1 s, isolation (S4) and the
   quality probes (S5), per scenario. On Ubuntu, leave its Windows samplers off; the guard's CSV has the memory.
-- From `$OUT/<arm>-mem.csv`: lowest available RAM and when, the tree's peak RssAnon, RssFile and RssShmem, and physical read and
-  write bytes per scenario (the driver's start and end times are in `<arm>-arm.json`).
-- From the engine log (`<arm>-engine.log`, `<arm>-reads.txt`): file MB per request, the lend lines, the RAM budget line, the park
+- From `$OUT/summary.md`, and `$OUT/arms/ARM/mem.csv` for the detail: lowest available RAM and when, the tree's peak RssAnon,
+  RssFile and RssShmem, and physical read and write bytes per scenario (the driver's start and end times are in `ARM-arm.json`).
+- From `gpu.csv`: temperature, clocks and throttle reasons; an arm that throttled while another did not is not comparable.
+- From the engine log (`ARM-engine.log`, `ARM-reads.txt`): file MB per request, the lend lines, the RAM budget line, the park
   lines (parked, skipped, "skip parking", spilled), the K/V streaming lines (pinned K/V per session) and, where on, the
   `recurrent state in RAM` lines, the `EXPERIMENTAL one-GPU lend reservation` line and the `busy lend cap` lines.
 
@@ -251,9 +291,10 @@ Decide:
 
 ## What is still missing
 
-- **`conctest2.py` itself.** It is not in the repository, so its command line is `$CONC` here. If you add it to the fork (for
-  example under `docs/cloud-experiments/conctest2/`, without its results), the cloud can run it through `run_arm.py` against the
-  server's mock engine and check the plumbing before the laptop.
+- **`conctest2.py` itself.** It is not in the repository, so the dry run used `plumbing_driver.py` in its place, and its command
+  line in the plan file is a guess. If you add it to the fork (for example under `docs/cloud-experiments/conctest2/`, without
+  its results), the cloud can run it through `validate_local.py --selftest`'s mock setup and check its options and files before
+  the laptop.
 - **No Linux measurement yet.** A1 is the first.
 - **A routing trace.** Still none: problem 8's offline replay waits for one `--dump-routing` run on the laptop.
 
@@ -261,7 +302,7 @@ Decide:
 
 | Step | Model loads | Answers |
 |---|---|---|
-| R1-R3 | 0 | Branches, scripts, engines built with matching settings, test configs that cannot change production |
+| Fetch and check | 0 | The bundle's checksums, libraries and driver; production stopped; mains power |
 | A1-A3 | 3 | The Ubuntu reference; the patches' default path; who holds the recurrent state; whether the reservation beats `--prefill 2048` |
 | A4-A6 | 1 each | Upstream #9041, #8712's lazy host K/V and #8908, each alone against A1 |
 | A7, A3b | 0-2 | Only on their conditions |

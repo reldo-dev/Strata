@@ -20,6 +20,11 @@ Steps:
    OUT/ARM-arm.json: the program and its SHA-256, the config's SHA-256, the environment added, start and ready times,
    each driver's command, start, end and exit code.
 
+Cleanup: the server runs the engine in a process group of its own, so every stop here (the end of the arm, a driver
+timeout, SIGTERM from mem_guard) walks the process tree by parent links and ends all of it. A process still alive
+afterwards is listed in "left_alive" and the exit code is 7. Exit codes: 0 fine, 3 stopped by a signal (the guard),
+4 a driver failed or timed out, 5 the server died during the drivers, 6 the server was never ready, 7 leftovers.
+
 Standard library only. `--selftest` runs the whole sequence against the server's mock engine (needs the packages in
 terminal/requirements.txt, as the server does).
 """
@@ -38,6 +43,18 @@ import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import mem_guard  # noqa: E402  (same folder: the process-tree helpers)
+
+
+class Stopped(Exception):
+    """SIGTERM or SIGINT reached this script (the memory guard stopping the run): unwind, so the finally block still
+    stops the server and the engine. Without it the default SIGTERM action ends this script at once and leaves the
+    server, which runs in a session of its own, and the engine behind."""
+
+
+def _on_signal(signum, _frame):
+    raise Stopped(f"signal {signum}")
 
 
 def sha256(p: str) -> str | None:
@@ -73,19 +90,37 @@ def wait_ready(port: int, proc: subprocess.Popen, timeout: float) -> float:
     raise RuntimeError(f"the server was not ready after {timeout:.0f} s")
 
 
-def stop(proc: subprocess.Popen, wait: float = 60) -> None:
-    if proc.poll() is not None:
-        return
+def stop(proc: subprocess.Popen, wait: float = 60) -> list[int]:
+    """Stop the server, then anything it started that is still alive. The server ends the engine itself on SIGTERM
+    (STOP, then QUIT), so it gets `wait` seconds first. Returns the PIDs that survived even SIGKILL."""
     if sys.platform == "win32":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
-        proc.wait()
-        return
-    os.killpg(proc.pid, signal.SIGTERM)
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+            proc.wait()
+        return []
+    return [p for p, _ in mem_guard.stop_tree(proc, grace=wait, term_all=False)]
+
+
+def spill_dir(cfg: dict) -> str | None:
+    args = [str(x) for x in cfg.get("args", [])]
+    for i, x in enumerate(args[:-1]):
+        if x == "--conversation-spill-dir":
+            return args[i + 1]
+    return None
+
+
+def run_driver(line: str, env: dict, timeout: float | None) -> tuple[int | str, list[int]]:
+    """One driver in a session of its own, so a timeout ends it and everything it started."""
+    kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
+    p = subprocess.Popen(line, shell=True, env=env, **kw)
     try:
-        proc.wait(wait)
+        return p.wait(timeout), []
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+        left = stop(p, wait=10)
+        return "timeout", left
+    except Stopped:
+        stop(p, wait=10)
+        raise
 
 
 def run_arm(a: argparse.Namespace) -> int:
@@ -97,6 +132,21 @@ def run_arm(a: argparse.Namespace) -> int:
     rec = {"arm": a.arm, "config": os.path.abspath(a.config), "config_sha256": sha256(a.config),
            "exe": cfg.get("exe"), "exe_sha256": sha256(cfg.get("exe", "")), "env_added": added,
            "engine": a.engine, "port": a.port, "drivers": []}
+    log = cfg.get("log")
+    if log and os.path.exists(log):
+        # an earlier run with the same config appends to the same log: move it aside, so this arm's copy is its own
+        old = f"{log}.{time.strftime('%Y%m%d-%H%M%S')}.prev"
+        os.replace(log, old)
+        rec["log_moved_aside"] = old
+    sp = spill_dir(cfg)
+    if a.fresh_spill and sp:
+        # an arm must not adopt the conversations an earlier arm spilled; only a folder under --out is ever emptied
+        out_real = os.path.realpath(a.out)
+        if os.path.commonpath([os.path.realpath(sp), out_real]) != out_real:
+            raise SystemExit(f"run_arm: --fresh-spill: {sp} is not under {a.out}; refusing to empty it")
+        shutil.rmtree(sp, ignore_errors=True)
+        os.makedirs(sp, exist_ok=True)
+        rec["spill_dir_emptied"] = sp
     if a.drop_caches:
         rec["drop_caches"] = drop_caches()
         print(f"run_arm: page cache {rec['drop_caches']}", flush=True)
@@ -105,6 +155,10 @@ def run_arm(a: argparse.Namespace) -> int:
     kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
     rec["server_cmd"] = cmd
     rec["t_start"] = time.time()
+    old_handlers = {}
+    if sys.platform != "win32":
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            old_handlers[sig] = signal.signal(sig, _on_signal)
     proc = subprocess.Popen(cmd, env=env, stdout=srv_out, stderr=subprocess.STDOUT, **kw)
     rc = 0
     try:
@@ -115,11 +169,11 @@ def run_arm(a: argparse.Namespace) -> int:
             line = d.format(**subst)
             t = time.time()
             print(f"run_arm: {a.arm}: driver: {line}", flush=True)
-            r = subprocess.run(line, shell=True, env=env)
-            rec["drivers"].append({"cmd": line, "t_start": t, "t_end": time.time(), "rc": r.returncode})
-            if r.returncode != 0:
+            drc, dleft = run_driver(line, env, a.driver_timeout)
+            rec["drivers"].append({"cmd": line, "t_start": t, "t_end": time.time(), "rc": drc, "left_alive": dleft})
+            if drc != 0:
                 rc = rc or 4
-                print(f"run_arm: {a.arm}: driver exited {r.returncode}", file=sys.stderr, flush=True)
+                print(f"run_arm: {a.arm}: driver {'timed out' if drc == 'timeout' else f'exited {drc}'}", file=sys.stderr, flush=True)
                 if a.stop_on_fail:
                     break
             if proc.poll() is not None:
@@ -132,12 +186,23 @@ def run_arm(a: argparse.Namespace) -> int:
     except RuntimeError as e:
         print(f"run_arm: {a.arm}: {e}", file=sys.stderr)
         rc = 6
+    except Stopped as e:
+        print(f"run_arm: {a.arm}: stopped by {e}; ending the server and the engine", file=sys.stderr, flush=True)
+        rec["stopped_by"] = str(e)
+        rc = 3
     finally:
-        stop(proc)
+        for sig, h in old_handlers.items():
+            signal.signal(sig, signal.SIG_IGN)      # a second signal must not interrupt the cleanup itself
+        left = stop(proc, a.stop_wait)
         srv_out.close()
         rec["t_stop"] = time.time()
         rec["server_rc"] = proc.returncode
-    log = cfg.get("log")
+        rec["left_alive"] = left
+        for sig, h in old_handlers.items():
+            signal.signal(sig, h)
+    if rec["left_alive"]:
+        print(f"run_arm: {a.arm}: still alive after the stop: {rec['left_alive']}", file=sys.stderr, flush=True)
+        rc = rc or 7
     if log and os.path.isfile(log):
         dst = os.path.join(a.out, f"{a.arm}-engine.log")
         shutil.copyfile(log, dst)
@@ -160,7 +225,7 @@ def selftest(python: str) -> int:
         drv2 = f"{python} -c \"import sys,os; sys.exit(0 if os.environ.get('ARM_FLAG')=='7' else 9)\""
         ns = argparse.Namespace(arm="mock", config=cfg, server=os.path.abspath(server), out=d, port=8096, engine="mock",
                                 env=["ARM_FLAG=7"], driver=[drv1, drv2], idle=1, drop_caches=False, ready_timeout=120,
-                                stop_on_fail=False, python=python)
+                                stop_on_fail=False, python=python, driver_timeout=60, stop_wait=10, fresh_spill=False)
         rc = run_arm(ns)
         rec = json.load(open(os.path.join(d, "mock-arm.json")))
         assert rc == 0 and [x["rc"] for x in rec["drivers"]] == [0, 0], (rc, rec["drivers"])
@@ -187,6 +252,11 @@ def main() -> int:
     ap.add_argument("--drop-caches", action="store_true")
     ap.add_argument("--ready-timeout", type=float, default=1800)
     ap.add_argument("--stop-on-fail", action="store_true")
+    ap.add_argument("--driver-timeout", type=float, default=None,
+                    help="seconds one driver may run; then it and everything it started are stopped (rc \"timeout\")")
+    ap.add_argument("--stop-wait", type=float, default=60, help="seconds the server gets to end the engine before SIGKILL")
+    ap.add_argument("--fresh-spill", action="store_true",
+                    help="empty the config's --conversation-spill-dir first (only when it lies under --out)")
     ap.add_argument("--python", default=sys.executable, help="the Python that runs server.py")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()

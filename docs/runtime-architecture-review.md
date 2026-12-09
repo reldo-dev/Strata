@@ -29,6 +29,10 @@ experimental build, made with the same settings ([local validation plan](local-v
 numbers stay as the historical reference that set the priorities. The section "Upstream pull requests after the foundation"
 says which open upstream work touches these problems and what that means for each experimental patch.
 
+**Revision 5 (same day).** No new architecture. This revision lowers the risk and the cost of the laptop run: an adversarial
+review of #8908 with CPU tests against its own code (the section on #8908 below, cloud results E15), the engines kept as a
+bundle for Ubuntu 24.04 (E14), and one command for the whole validation, dry-run against the mock engine (E13).
+
 ## Revision 2: priorities for the reference computer
 
 The computer: RTX 4060 Laptop (Ada, SM 8.9, 8 GB VRAM), i9-13950HX, 32 GB DDR5. Native GGUF Qwen4-35B-A3B GSQ-RCO IQ3_XXS on
@@ -504,19 +508,22 @@ its own): `b22f6e04e`, `b7a2c9e1d` and the lazy-K/V part of `93dfe2cd6`, cherry-
 - **Copy-on-write K/V paging** (problem 4), until a workload that branches past 262K tokens is measured.
 - **A unified memory manager** (problem 2), until it is tied to a failure rate.
 
-## Order of work (revision 4)
+## Order of work (revision 5)
 
 Nothing is merged. The experimental branches stay separate until the reference computer has run them. Plan steps named R0-R5
 in the revision 2 and 3 text above refer to the plan's revision 3. In revision 4, R0 is answered by the reports, R1-R3 prepare
-the branches, engines and configs, revision 3's R3 and R4 become arms A1-A3 (and A7), and R5's upstream work becomes A4-A6.
+the branches, engines and configs, revision 3's R3 and R4 become arms A1-A3 (and A7), and R5's upstream work becomes A4-A6. In
+revision 5 the bundle and `validate_local.py` do R1-R3, and the arms keep their names.
 
-1. Already done in the cloud: the unmodified tree and the stack compile and link for SM 8.9 with CUDA 12.9 (cloud results, E11).
-2. Plan R1-R3: build the engines on the laptop with `build_pair.py`, make the test configs.
-3. Plan A1-A3 (three loads, `conctest2.py` unchanged in each): the Ubuntu reference, the stack's default path with the
-   recurrent-state split, and the reservation at chunk 4096 against `--prefill 2048`.
+1. Done in the cloud: the five engines compile and link for SM 8.9 with CUDA 12.9 and are kept as a checked bundle for Ubuntu
+   24.04 (cloud results, E11, E12, E14); the orchestration was dry-run against the mock engine (E13); #8908's policy code and
+   server handling have CPU tests (E15).
+2. On the laptop, one command (plan, "The single command"): the checks, then A1-A6, then the summary.
+3. A1-A3 (three loads, `conctest2.py` unchanged in each): the Ubuntu reference, the stack's default path with the recurrent-state
+   split, and the reservation at chunk 4096 against `--prefill 2048`.
 4. From A2's split: the smallest follow-up for problem 3 (bound the slot chains, or free the spill writer's images after a park),
    or the settings arm A7.
-5. Plan A4-A6: upstream #9041, #8712's lazy host K/V and #8908, each alone.
+5. A4-A6: upstream #9041, #8712's lazy host K/V and #8908, each alone.
 6. Then "slot 0 is the main session" (problem 5), sized by what A2 and A5 leave.
 
 ## Unresolved assumptions
