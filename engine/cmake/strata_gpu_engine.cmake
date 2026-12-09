@@ -377,6 +377,43 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(split_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
     endif()
   endif()
+  # --kv-pool (#8908): the real KvPoolManager (kv_pool.cpp) and VMM ranges (vmm.cpp) on a CPU-only PC.  The CUDA runtime
+  # calls are wrapped at the link and the VMM driver entry points are fakes handed out by the wrapped
+  # cudaGetDriverEntryPointByVersion; no libcudart is linked, so a runtime call the test does not wrap fails to link.
+  # Budgets, rollback at every failing allocation, zero-copy transfer, preemption choice, and seeded random sequences
+  # (KVPOOL_TEST_SEEDS / KVPOOL_TEST_STEPS) with the invariants checked after every step.
+  if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"
+     AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/kv_pool_manager_test.cpp")
+    add_executable(kv_pool_manager_test tests/core/kv_pool_manager_test.cpp src/core/kv_pool.cpp src/core/vmm.cpp)
+    target_include_directories(kv_pool_manager_test PRIVATE include ${_strata_gpu_include_directories})
+    foreach(_kvp_fn cudaHostAlloc cudaHostGetDevicePointer cudaFreeHost cudaMalloc cudaFree cudaMemset cudaMemsetAsync
+                    cudaMemcpyAsync cudaStreamSynchronize cudaDeviceSynchronize cudaGetLastError cudaGetDevice
+                    cudaGetDriverEntryPointByVersion cudaGetDriverEntryPoint)
+      target_link_options(kv_pool_manager_test PRIVATE "-Wl,--wrap=${_kvp_fn}")
+    endforeach()
+    add_test(NAME kv_pool_manager_test COMMAND kv_pool_manager_test)
+    set_tests_properties(kv_pool_manager_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 300)
+    # Defects found in review, one check each: the check exits 1 while the defect is there (WILL_FAIL keeps the suite
+    # green and the defect visible in the test list) and prints "FIXED <name>" and exits 0 once it is fixed, which turns
+    # its entry red: then drop it from this list.
+    #   stale-device-table       release_owner / transfer_owner leave the device slab table pointing at freed or
+    #                            another owner's bundles until the next ensure_owner (kv_pool.cpp:700-710, 828-848)
+    #   vmm-budget-shrinks       --kv-pool-tokens 131072 gives a smaller VMM budget (97) than 65536 (114) at
+    #                            --max-context 65536, 3 owners (kv_pool.cpp:171-179)
+    #   budget-rounds-up         --kv-pool-tokens is rounded up to whole 2,048-token slabs (kv_pool.cpp:115)
+    #   unmap-failure-drift      a failed cuMemUnmap in release_owner leaks the chunk and drifts used_vmm_chunks_
+    #                            (kv_pool.cpp:711-724)
+    #   transfer-double-release  a failed cuMemMap plus a failed cuMemUnmap in transfer_owner releases one VMM handle
+    #                            twice (kv_pool.cpp:817-822 with vmm.cpp:216-224)
+    #   pin-sim-ratchet          slab bundles are charged to STRATA_TEST_PIN_BUDGET_MIB but never uncharged
+    #                            (kv_pool.cpp:514 vs 545)
+    foreach(_kvp_known stale-device-table vmm-budget-shrinks budget-rounds-up unmap-failure-drift transfer-double-release
+                       pin-sim-ratchet)
+      add_test(NAME kv_pool_known_${_kvp_known} COMMAND kv_pool_manager_test known ${_kvp_known})
+      set_tests_properties(kv_pool_known_${_kvp_known} PROPERTIES WILL_FAIL TRUE LABELS "known-failure"
+                           ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
+    endforeach()
+  endif()
   # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/expert_profile_save_test.cpp")
     enable_testing()
