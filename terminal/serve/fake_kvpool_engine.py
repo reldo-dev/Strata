@@ -140,7 +140,7 @@ def parse(ids):
     pb = bytes(int(x) & 255 for x in ids)
     flags = 0
     for word, bit in ((b"KVOVERFLOW", OVERFLOW), (b"KVADMITOVF", ADMIT_OVERFLOW), (b"KVSOLOOVF", SOLO_OVERFLOW),
-                      (b"KVSOLOFULL", SOLO_FULL), (b"KVALONEFULL", ALONE_FULL)):
+                      (b"KVSOLOFULL", SOLO_FULL), (b"KVALONEFULL", ALONE_FULL), (b"KVALWAYSFULL", ALWAYS_FULL)):
         if word in pb:
             flags |= bit
     long_one = b"LONGREPLY" in pb

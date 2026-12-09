@@ -1724,6 +1724,10 @@ class StrataEngine:
         request of the new process: a BSTOP or BYIELD that followed the old request would end that one."""
         if self.gen != born:
             raise EngineDied("the engine restarted while this request was running; it was not completed")
+        if getattr(self, "starting", False):
+            # kv-pool fix: restart() sets the new process before it moves `gen` (at READY): a line written now would reach
+            # the new engine while this request reads the old one's queue
+            raise EngineDied("the engine is restarting; this request was not sent")
         self._send(text)
 
     def _quarantine_control(self, until: str, born: int, lines_q, slot, holding: bool) -> None:
@@ -2491,7 +2495,9 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    # kv-pool fix (#4451): only to the engine whose queues this request reads; a restart since it took the
+                    # control lines ends it here, unsent, instead of leaving the new engine's answer to the next request
+                    self._send_for(born, f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_pool_deadline = deadline     # kv-pool fix: still applies to a pool wait
                         cancel._strata_queue_deadline = None
@@ -2544,11 +2550,14 @@ class StrataEngine:
                             holding = False
                         if cancel.is_set():
                             return
+                        if not out:         # kv-pool fix: queued again (as the slot path)
+                            cancel._strata_queue_deadline = getattr(cancel, "_strata_pool_deadline", None)
                         pool_refusals = yield from self._kvpool_after_refusal(pool_refusals, pool_epoch, born, cancel, e, not out)
                         if cancel.is_set():
                             return
                         continue
                     phase = "none"                          # its DONE is read
+                    cancel._strata_pool_deadline = None     # kv-pool fix: admitted; a later pass on this Event has no stale deadline
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2665,7 +2674,9 @@ class StrataEngine:
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
                     pool_epoch = self._kvpool_epoch()       # kv-pool fix: a release after this counts for a refusal of this BGEN
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    # kv-pool fix (#4451): only to the engine whose queues this request reads; a restart since it took the
+                    # control lines ends it here, unsent, instead of leaving the new engine's answer to the next request
+                    self._send_for(born, f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_pool_deadline = deadline     # kv-pool fix: still applies to a pool wait
                         cancel._strata_queue_deadline = None
@@ -2727,6 +2738,8 @@ class StrataEngine:
                                 holding = False
                             if cancel.is_set():
                                 return
+                            if not out:     # kv-pool fix: queued again: the queue deadline applies to every wait (lines, slot, pool)
+                                cancel._strata_queue_deadline = getattr(cancel, "_strata_pool_deadline", None)
                             pool_refusals = yield from self._kvpool_after_refusal(pool_refusals, pool_epoch, born, cancel, e, not out)
                             if cancel.is_set():
                                 return
@@ -2759,6 +2772,7 @@ class StrataEngine:
                         slot = None
                         continue
                     cont = bool(self._ctl_result and self._ctl_result[1])
+                    cancel._strata_pool_deadline = None     # kv-pool fix: admitted (see the solo path)
                     admission_pending = cont
                     phase = "slot" if cont else "none"
                     while pending:
@@ -3260,6 +3274,8 @@ class StrataEngine:
                     msg = line[4:].strip()
                     if msg.startswith("kvpool resident VRAM overflow"):   # kv-pool fix: a 503 here too, as with --batch
                         raise EngineKvPoolOverflow(msg)
+                    if "kvpool full" in msg:              # kv-pool fix: one request at a time and no room for it: a 503
+                        raise GpuBusy("the shared K/V pool is full; try again in a moment", retry_after=5)   # (it was a 400)
                     raise ValueError(msg)
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE

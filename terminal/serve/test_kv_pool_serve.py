@@ -732,6 +732,27 @@ class OverflowHttp(KvPoolCase):
         time.sleep(0.1)
         return t, out
 
+    def test_kvpool_full_without_batch_slots_is_a_503(self):
+        """--kv-pool without --batch: "ERR GEN: kvpool full" was a 400 (invalid request); with --batch it is a 503."""
+        for slots in (0, 2):
+            with self.subTest(slots=slots):
+                self.start(slots=slots, budget=65536)
+                self.engine._model_eos_ids = {fk.BYTE_EOS, fk.EOS}
+                self.start_http()
+                code, body = self.chat("KVALWAYSFULL hello")
+                self.assertEqual(code, 503, body)
+                code, body = self.chat("fine again")
+                self.assertEqual(code, 200, body)
+                self.httpd.shutdown()
+                self.httpd.server_close()
+                self.httpd = None
+                self.engine.unload()
+                self.engine = None
+                self.popen.stop()
+                self.popen = None
+                self.tmp.cleanup()
+                self.tmp = None
+
     def test_slot_overflow_over_http(self):
         self.start(budget=65536, step=0.03)
         self.engine._model_eos_ids = {fk.BYTE_EOS, fk.EOS}
@@ -931,6 +952,80 @@ class Isolation(KvPoolCase):
         self.assertIs(e.proc, proc0, "the engine was restarted")
         self.assertTrue(e.alive())
         self.recovers()
+
+    # ---- the second review's findings (exp/kv-pool-fix, 81da56f): each failed before its fix
+
+    def test_a_refused_request_keeps_its_queue_deadline_while_it_waits_for_the_lines(self):
+        """A is refused with nothing else running; in its pause C takes the control lines for a long read.  A's 1 s
+        queue deadline ends it near 1 s (it waited for C's whole read, 9.4 s, and could then run late)."""
+        e = self.start(budget=8192, step=0.2)
+        a = Req(e, fk.structured(12, 30, 200, flags=fk.ALWAYS_FULL), 40, "A")
+        a.cancel._strata_queue_deadline = time.monotonic() + 1.0
+        a.start()
+        self.wait_event(lambda l: l.startswith("ERRFULL") and "seed=12" in l)
+        c = Req(e, fk.structured(13, 5, 3000), 10, "C").start()
+        self.assertTrue(a.join(30))
+        self.assertTrue(c.join(30))
+        self.assertIsInstance(a.exc, server.QueueWaitExpired)
+        self.assertLess(a.t_end - a.t_start, 2.0, "A waited past its queue deadline for the control lines")
+        self.check_own(c, 13, 5)
+
+    def test_a_later_pass_on_the_same_request_has_no_stale_pool_deadline(self):
+        """Service runs several passes of one request on one cancel Event (the thinking budget's wrap-up).  Pass 1 is
+        admitted at once; pass 2 is refused for the pool after pass 1's deadline: it waits for the release and
+        completes (it failed at once with QueueWaitExpired)."""
+        e = self.start(budget=1024, step=0.01)
+        cancel = threading.Event()
+        cancel._strata_queue_deadline = time.monotonic() + 0.5
+        first = [t for t in e.generate(fk.structured(12, 5, 100), 10, {}, cancel) if t is not None]
+        self.assertEqual(first, fk.reply_of(12, 5))
+        time.sleep(0.6)
+        b = self.running(11, 200, 600, name="B")
+        a = Req(e, fk.structured(13, 20, 600), 25, "A2")
+        a.cancel = cancel
+        a.start()
+        self.assertTrue(a.join(20))
+        self.assertTrue(b.join(20))
+        self.assertEqual((a.outcome, a.tokens), ("completed", fk.reply_of(13, 20)), a.exc)
+
+    def restart_just_before_the_send(self, e, req, name):
+        """Restart the engine (on another thread, waited for) while `req` holds the control lines, just before its
+        admission line is sent: inside its call of `name` (a method it calls then)."""
+        real, fired = getattr(e, name), []
+
+        def hook(*args, **kw):
+            if threading.current_thread() is req.thread and not fired:
+                fired.append(1)
+                t = threading.Thread(target=e.restart)
+                t.start()
+                t.join(30)
+            return real(*args, **kw)
+        return mock.patch.object(e, name, hook), fired
+
+    def test_a_restart_between_taking_the_lines_and_the_send(self):
+        """The admission went to the new engine while the request read the old one's queue: the next request read its
+        token (on the pull request's server too; this window is older than the pool).  Now it ends unsent."""
+        for name in ("_kvpool_epoch", "pen_from_key"):
+            with self.subTest(at=name):
+                e = self.start(budget=8192, step=0.01)
+                b = self.running(11, 300, 200, name="B")
+                a = Req(e, fk.structured(12, 30, 300), 40, "A")
+                p, fired = self.restart_just_before_the_send(e, a, name)
+                with p:
+                    a.start()
+                    self.assertTrue(a.join(20), "A never ended")
+                    self.assertTrue(b.join(20), "B never ended")
+                self.assertEqual(fired, [1])
+                self.check_own(a, 12, 30)
+                self.check_own(b, 11, 300)
+                self.recovers()
+                self.assertEqual(self.violations(), [])
+                self.engine.unload()
+                self.engine = None
+                self.popen.stop()
+                self.popen = None
+                self.tmp.cleanup()
+                self.tmp = None
 
     RESTART_SEEDS = int(os.environ.get("STRATA_KVPOOL_RESTART_SEEDS", "8"))
 
