@@ -59,6 +59,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -68,6 +69,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import mem_guard  # noqa: E402
+import run_arm  # noqa: E402
 import safe_test_config  # noqa: E402
 
 # CUDA 12.x programs built for real SM89 code (no PTX) run on drivers from 525.60.13 on (minor version compatibility);
@@ -136,6 +138,30 @@ def procs_matching(needles: list[str], comm: str | None = None) -> list[dict]:
             continue
         if (comm and name == comm) or any(n and n in cmd for n in needles):
             out.append({"pid": int(d), "comm": name, "cmd": cmd[:300]})
+    return out
+
+
+TAG = "STRATA_VALIDATION_TAG"
+
+
+def procs_tagged(prefix: str) -> list[dict]:
+    """Processes (not this one) whose environment has TAG=<a value under prefix>: an arm's server, engine, drivers and
+    whatever they started, a daemon that left the tree included."""
+    out = []
+    me = os.getpid()
+    want = f"{TAG}={prefix}".encode()
+    for d in os.listdir("/proc") if os.path.isdir("/proc/self") else []:
+        if not d.isdigit() or int(d) == me:
+            continue
+        try:
+            env = open(f"/proc/{d}/environ", "rb").read().split(b"\0")
+            if not any(e.startswith(want) for e in env):
+                continue
+            cmd = open(f"/proc/{d}/cmdline", "rb").read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            name = open(f"/proc/{d}/comm").read().strip()
+        except OSError:
+            continue
+        out.append({"pid": int(d), "comm": name, "cmd": cmd[:300]})
     return out
 
 
@@ -255,6 +281,8 @@ def load_plan(path: str) -> dict:
 def select_arms(plan: dict, names: list[str] | None = None, baseline: bool = False) -> dict:
     """The plan with only the arms to run now in "arms" (in the plan's order); "_order" keeps them all."""
     if baseline:
+        if names:
+            raise SystemExit("validate_local: --baseline runs the first arm only; give it or --arms, not both")
         names = [plan["arms"][0]["name"]]
     if not names:
         return plan
@@ -272,16 +300,23 @@ USAGE_RE = re.compile(r"^usage:|unrecognized arguments|the following arguments a
 OPTION_RE = re.compile(r"(?<![\w-])(--[A-Za-z0-9][\w-]*)")
 
 
-def driver_options(line: str) -> list[str]:
-    """The --options a driver line passes (the name only: `--out=X` is `--out`)."""
+def script_args(line: str) -> list[str]:
+    """The arguments after the driver's .py script (a wrapper's own options before it, `taskset --cpu-list`, are not
+    the driver's); the whole line when it names no .py script."""
     try:
         toks = shlex.split(line)
     except ValueError:
         toks = line.split()
-    return [t.split("=", 1)[0] for t in toks if t.startswith("--") and len(t) > 2]
+    i = next((k for k, t in enumerate(toks) if t.endswith(".py")), None)
+    return toks[i + 1:] if i is not None else toks
 
 
-def driver_help(line: str, timeout: float = 30) -> tuple[int | None, str]:
+def driver_options(line: str) -> list[str]:
+    """The --options a driver line passes to the driver (the name only: `--out=X` is `--out`)."""
+    return [t.split("=", 1)[0] for t in script_args(line) if t.startswith("--") and len(t) > 2]
+
+
+def driver_help(line: str, timeout: float = 30, tag: str | None = None) -> tuple[int | None, str]:
     """`<interpreter> <script.py> --help` of a driver line: its exit code and text (None: no .py in the line)."""
     try:
         toks = shlex.split(line)
@@ -290,11 +325,22 @@ def driver_help(line: str, timeout: float = 30) -> tuple[int | None, str]:
     i = next((k for k, t in enumerate(toks) if t.endswith(".py")), None)
     if i is None:
         return None, "no .py script in the line"
+    # in a session of its own, with the tag: a driver without --help that just runs is stopped with all it started
+    env = {**os.environ, TAG: tag} if tag else None
     try:
-        r = subprocess.run(toks[:i + 1] + ["--help"], capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout + r.stderr
-    except (OSError, subprocess.TimeoutExpired) as e:
+        p = subprocess.Popen(toks[:i + 1] + ["--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             env=env, start_new_session=True)
+    except OSError as e:
         return 1, str(e)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        mem_guard.stop_tree(p, grace=5, term_all=True)
+        out, rc = f"--help did not end in {timeout:.0f} s", 1
+    if tag:
+        kill_pids([x["pid"] for x in procs_tagged(tag)])
+    return rc, out
 
 
 def unknown_options(line: str, help_text: str) -> list[str]:
@@ -320,10 +366,14 @@ def check_drivers(plan: dict, py: str) -> list[dict]:
     os.makedirs(ddir)
     subst = {"base_url": f"http://127.0.0.1:{plan['port']}", "port": str(plan["port"]), "out": ddir, "arm": "driver-check"}
     for k, d in enumerate(plan["drivers"]):
-        line = d.format(**subst)
-        rc, text = driver_help(line)
+        line = run_arm.fill(d, subst)
+        rc, text = driver_help(line, tag=ddir + os.sep)
         name = f"driver {k + 1} arguments (--help)"
-        if rc is None:
+        sub = script_args(line)
+        if rc is not None and sub and not sub[0].startswith("-"):
+            res.append({"check": name, "status": "warn",
+                        "detail": f"a subcommand ({sub[0]}): its options are not in the top --help; only the run below checks them"})
+        elif rc is None:
             res.append({"check": name, "status": "warn", "detail": f"{text}: only the run below checks it"})
         elif rc != 0:
             res.append({"check": name, "status": "warn", "detail": f"--help exited {rc}: only the run below checks it"})
@@ -346,7 +396,13 @@ def check_drivers(plan: dict, py: str) -> list[dict]:
     log = os.path.join(ddir, "driver-check.log")
     t = time.time()
     with open(log, "w") as lf:
-        rc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT).returncode
+        rc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, env={**os.environ, TAG: ddir + os.sep}).returncode
+    left = procs_tagged(ddir + os.sep)                  # a helper a driver started outside its tree: not into the arms
+    if left:
+        kill_pids([x["pid"] for x in left])
+        res.append({"check": "driver run against the mock engine: left running", "status": "warn",
+                    "detail": f"killed {[x['cmd'][:80] for x in left]}: the driver starts processes it does not end, and "
+                              "each arm will kill them the same way (exit 7)"})
     text = open(log, encoding="utf-8", errors="replace").read()
     try:
         drivers = json.load(open(os.path.join(ddir, "driver-check-arm.json")))["drivers"]
@@ -483,6 +539,9 @@ def preflight(plan: dict, allow_battery: bool = False) -> list[dict]:
     miss = [s for s in scripts if not os.path.isfile(s)]
     add("driver scripts", "fail" if miss else "ok", miss or scripts)
     add("server.py", "ok" if os.path.isfile(plan["server"]) else "fail", plan["server"])
+    for arm in plan["arms"]:
+        if arm.get("server") and arm["server"] != plan["server"]:
+            add(f"server.py of {arm['name']}", "ok" if os.path.isfile(arm["server"]) else "fail", arm["server"])
     # the system, recorded
     osr = {}
     try:
@@ -524,7 +583,7 @@ def wait_cool(plan: dict, last_stop: float | None, mock: bool) -> dict:
 def leftovers(plan: dict, mock: bool) -> dict:
     """Anything an earlier arm left: our processes (an arm folder in the command line), the port, GPU processes."""
     arms_dir = os.path.join(os.path.abspath(plan["out"]), "arms") + os.sep
-    ours = procs_matching([arms_dir])
+    ours = procs_tagged(arms_dir)
     return {"processes": ours, "port_free": port_free(plan["port"]), "gpu_apps": [] if mock else gpu_apps()}
 
 
@@ -541,7 +600,21 @@ def start_gpu_sampler(path: str, mock: bool) -> subprocess.Popen | None:
                             stdout=f, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def run_one(plan: dict, arm: dict, base_budget: float | None, py: str, extra_meminfo: str | None) -> dict:
+class Stopped(Exception):
+    """SIGTERM or SIGHUP to the runner: the arm under way is stopped and recorded, then the run ends."""
+
+
+def _on_signal(signum, frame):
+    raise Stopped(f"signal {signum}")
+
+
+def arm_key(plan: dict, arm: dict) -> dict:
+    """What decides an arm's result: its settings and the SHA-256 of its program.  A kept row (--resume) must match."""
+    return {"spec": {k: v for k, v in arm.items() if k != "name"}, "binary_sha256": sha256(binary_of(plan, arm["build"])),
+            "drivers": plan["drivers"], "common_env": plan["common_env"], "common_args": plan["common_args"]}
+
+
+def run_one(plan: dict, arm: dict, budgets: dict, py: str, extra_meminfo: str | None) -> dict:
     name = arm["name"]
     adir = os.path.join(os.path.abspath(plan["out"]), "arms", name)
     if os.path.isdir(adir):
@@ -554,11 +627,12 @@ def run_one(plan: dict, arm: dict, base_budget: float | None, py: str, extra_mem
     if isinstance(budget, (int, float)) and not isinstance(budget, bool):
         add_args += ["--resident-budget-gib", f"{float(budget):.2f}"]
     elif isinstance(budget, str) and budget.startswith("from:"):
-        if base_budget is None:
+        src = budgets.get(budget[5:])                   # that arm's own value, never another's
+        if src is None:
             rec["error"] = f"expert_budget {budget}: that arm's expert RAM is not known (did it run and log it?)"
             rec["rc"] = 9
             return rec
-        add_args += ["--resident-budget-gib", f"{base_budget:.2f}"]
+        add_args += ["--resident-budget-gib", f"{src:.2f}"]
     rec["expert_budget_rule"] = budget
     prod = json.load(open(plan["prod_config"], encoding="utf-8"))
     cfg, notes = safe_test_config.make_test_config(prod, adir, plan["min_free_mib"], exe=exe, name=name, add_args=add_args)
@@ -570,7 +644,9 @@ def run_one(plan: dict, arm: dict, base_budget: float | None, py: str, extra_mem
     env = {k: str(v).replace("{armdir}", adir) for k, v in env.items()}
     drivers = list(plan["drivers"])
     if plan["smoke_driver"]:
-        drivers.insert(0, f"{py} {os.path.join(HERE, 'plumbing_driver.py')} --url {{base_url}} --out {{out}}/{{arm}}-plumbing.jsonl")
+        drivers.insert(0, f"{shlex.quote(py)} {shlex.quote(os.path.join(HERE, 'plumbing_driver.py'))} --url {{base_url}} "
+                          f"--out {{out}}/{{arm}}-plumbing.jsonl")
+    rec["key"] = arm_key(plan, arm)
     ra = [py, os.path.join(HERE, "run_arm.py"), "--arm", name, "--config", cfg_path, "--server", arm.get("server", plan["server"]),
           "--out", adir, "--port", str(plan["port"]), "--engine", plan["engine"], "--idle", str(arm.get("idle_s", plan["idle_s"])),
           "--ready-timeout", str(arm.get("ready_timeout_s", plan["ready_timeout_s"])),
@@ -589,13 +665,25 @@ def run_one(plan: dict, arm: dict, base_budget: float | None, py: str, extra_mem
     rec["cmd"] = cmd
     sampler = start_gpu_sampler(os.path.join(adir, "gpu.csv"), plan["engine"] == "mock")
     t = time.time()
+    stopped = None
     with open(os.path.join(adir, "orchestration.log"), "w") as lf:
-        rec["rc"] = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT).returncode
+        # a session of its own: Ctrl-C or a closed terminal reaches this runner only, which then stops the arm in order
+        p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env={**os.environ, TAG: adir + os.sep},
+                             start_new_session=True)
+        try:
+            rec["rc"] = p.wait()
+        except BaseException as e:                      # SIGTERM/SIGHUP (Stopped) or Ctrl-C: stop the arm, then record it
+            stopped = e
+            mem_guard.stop_tree(p, grace=float(plan["stop_wait_s"]) + 30, term_all=True)
+            rec["rc"] = 3
+            rec["runner_stopped"] = f"the runner was stopped ({type(e).__name__} {e})"
     rec["wall_s"] = round(time.time() - t, 1)
     if sampler:
         mem_guard.stop_tree(sampler, grace=5)
-    # leftovers of this arm: killed here, recorded, and the arm counts as failed
-    left = procs_matching([adir + os.sep, cfg_path])
+    # leftovers of this arm (by the tag every process of the arm inherits, or the test config in the command line):
+    # killed here, recorded, and the arm counts as failed.  A user's `tail -f` of the arm's log is neither.
+    left = procs_tagged(adir + os.sep) + [x for x in procs_matching([cfg_path]) if x["cmd"]]
+    left = list({x["pid"]: x for x in left}.values())
     if left:
         kill_pids([p["pid"] for p in left])
         rec["leftovers_killed"] = left
@@ -619,6 +707,8 @@ def run_one(plan: dict, arm: dict, base_budget: float | None, py: str, extra_mem
         if missing and rec["rc"] in (0, 4):
             rec["rc"] = 10
             rec["error"] = f"void: the logs never printed {missing}"
+    if stopped is not None:
+        rec["_stopped"] = stopped
     return rec
 
 
@@ -686,11 +776,15 @@ def write_summary(plan: dict, pre: list[dict], arms: list[dict]) -> None:
             ("peak_swap_used_mib", "swap MiB"), ("tree_read_mib", "read MiB"), ("expert_ram_gib", "expert RAM GiB"),
             ("gpu_max_temp_c", "GPU max C"), ("gpu_throttle_reasons", "throttle"), ("load_1min_before", "load before"),
             ("wall_s", "wall s")]
-    lines = ["# Local validation summary", "", f"Plan: `{plan.get('_path', '')}`. Exit codes: 0 fine, 3 the memory guard "
-             "stopped it, 4 a driver failed or timed out, 5 the server died, 6 never ready, 7 something was left running, "
+    lines = ["# Local validation summary", "", f"Plan: `{plan.get('_path', '')}`. Exit codes: 0 fine, 3 stopped (the memory "
+             "guard stopped it, or the runner was stopped), 4 a driver failed or timed out, 5 the server died, 6 never ready, 7 something was left running, "
              "9 not started, 10 void (the arm's feature never started: see require_log).", "", "| " + " | ".join(c[1] for c in cols) + " |", "|" + "---|" * len(cols)]
     for a in arms:
         lines.append("| " + " | ".join("" if a.get(k) is None else str(a.get(k)) for k, _ in cols) + " |")
+    notes = [f"- {a['arm']}: {a.get('runner_stopped') or a.get('error')}" for a in arms
+             if a.get("runner_stopped") or a.get("error")]
+    if notes:
+        lines += ["", "Why some arms did not finish:", ""] + notes
     flagged = [a["arm"] for a in arms if a.get("expert_ram_flag")]
     if flagged:
         lines += ["", f"Expert RAM differs by more than {BUDGET_TOLERANCE_GIB} GiB from the first arm in: {', '.join(flagged)}. "
@@ -724,45 +818,72 @@ def validate(plan: dict, check_only: bool = False, resume: bool = False, allow_b
         prev_all = {a["arm"]: a for a in json.load(open(sp)).get("arms", [])}
     prev = {k: a for k, a in prev_all.items() if a.get("rc") == 0} if resume else {}
     selected = {a["name"] for a in plan["arms"]}
-    arms_out, last_stop, base_budget = [], None, None
+    order = plan.get("_order", plan["arms"])
+    arms_out, last_stop = [], None
     mock = plan["engine"] == "mock"
-    for arm in plan.get("_order", plan["arms"]):
+
+    def rows() -> list[dict]:
+        """This run's rows, and the earlier rows of the arms it did not reach or was not asked for, in the plan's order."""
+        have = {a["arm"] for a in arms_out}
+        extra = {n: r for n, r in prev_all.items() if n not in have}
+        by = {a["arm"]: a for a in arms_out}
+        return [by.get(a["name"]) or extra[a["name"]] for a in order if a["name"] in by or a["name"] in extra]
+
+    def budgets() -> dict:
+        return {r["arm"]: r["expert_ram_gib"] for r in rows() if r.get("expert_ram_gib") is not None}
+
+    old = {}
+    if sys.platform != "win32":
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            old[sig] = signal.signal(sig, _on_signal)
+    try:
+        return _run_arms(plan, pre, py, meminfo_override, order, selected, prev, prev_all, arms_out, rows, budgets, mock)
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+
+
+def _run_arms(plan, pre, py, meminfo_override, order, selected, prev, prev_all, arms_out, rows, budgets, mock) -> int:
+    last_stop = None
+    for arm in order:
         name = arm["name"]
         if name not in selected:
-            if name in prev_all:                        # not asked for this time: its earlier row stays in the summary
-                arms_out.append(prev_all[name])
-            else:
-                continue
-        elif name in prev:
+            continue                                    # its earlier row, if any, stays in the summary (rows())
+        if name in prev and prev[name].get("key") == arm_key(plan, arm):
             print(f"validate_local: {name}: done before, kept (--resume)", flush=True)
             arms_out.append(prev[name])
-        else:
-            cool = wait_cool(plan, last_stop, mock)
+            continue
+        if name in prev:
+            print(f"validate_local: {name}: done before with another program or other settings: run again", flush=True)
+        cool = wait_cool(plan, last_stop, mock)
+        left = leftovers(plan, mock)
+        if left["processes"]:
+            kill_pids([p["pid"] for p in left["processes"]])
+        if left["gpu_apps"] or not left["port_free"]:
+            time.sleep(10)
             left = leftovers(plan, mock)
-            if left["processes"]:
-                kill_pids([p["pid"] for p in left["processes"]])
-            if left["gpu_apps"] or not left["port_free"]:
-                time.sleep(10)
-                left = leftovers(plan, mock)
-            if left["gpu_apps"] or not left["port_free"]:
-                rec = {"arm": name, "build": arm["build"], "rc": 9, "error": "the GPU or the port is still in use", "before": left}
-                arms_out.append(rec)
-                print(f"validate_local: {name}: not started: {rec['error']}: {left}", flush=True)
-                write_summary(plan, pre, arms_out)
-                break
-            print(f"validate_local: {name}: starting ({arm['build']})", flush=True)
-            mi = (meminfo_override or {}).get(name)
-            rec = run_one(plan, arm, base_budget, py, mi)
-            rec["cooldown"] = cool
-            rec["load_1min_before"] = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
-            rec["before"] = left
-            rec["meminfo_before"] = {k: meminfo().get(k) for k in ("MemAvailable", "SwapTotal", "SwapFree", "Cached")}
+        if left["gpu_apps"] or not left["port_free"]:
+            rec = {"arm": name, "build": arm["build"], "rc": 9, "error": "the GPU or the port is still in use", "before": left}
             arms_out.append(rec)
-            last_stop = time.time()
-            print(f"validate_local: {name}: exit {rec['rc']} in {rec.get('wall_s')} s", flush=True)
-        if base_budget is None and arms_out[-1].get("expert_ram_gib") is not None:
-            base_budget = arms_out[-1]["expert_ram_gib"]
-        write_summary(plan, pre, arms_out)
+            print(f"validate_local: {name}: not started: {rec['error']}: {left}", flush=True)
+            write_summary(plan, pre, rows())
+            break
+        print(f"validate_local: {name}: starting ({arm['build']})", flush=True)
+        mi = (meminfo_override or {}).get(name)
+        rec = run_one(plan, arm, budgets(), py, mi)
+        stopped = rec.pop("_stopped", None)
+        rec["cooldown"] = cool
+        rec["load_1min_before"] = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
+        rec["before"] = left
+        rec["meminfo_before"] = {k: meminfo().get(k) for k in ("MemAvailable", "SwapTotal", "SwapFree", "Cached")}
+        arms_out.append(rec)
+        last_stop = time.time()
+        print(f"validate_local: {name}: exit {rec['rc']} in {rec.get('wall_s')} s", flush=True)
+        if stopped is not None:
+            write_summary(plan, pre, rows())
+            print(f"validate_local: stopped ({stopped}); {name} was stopped and recorded; nothing else runs", flush=True)
+            return 3
+        write_summary(plan, pre, rows())
     print(f"validate_local: summary in {os.path.join(plan['out'], 'summary.md')}")
     done = {a["arm"]: a.get("rc") for a in arms_out}
     return 0 if all(done.get(n) == 0 for n in selected) else 2
@@ -904,6 +1025,44 @@ def selftest(py: str) -> int:
         assert validate(pl, py=py, check_only=True) == 1
         pre = json.load(open(os.path.join(pl["out"], "preflight.json")))
         assert [p["status"] for p in pre if p["check"] == "binary exp: SHA-256"] == ["fail"]
+        # --resume keeps a row only for the same program and settings: A1 (base) is unchanged, A3v (exp) is not
+        spec = {a["name"]: a for a in pl["arms"]}
+        assert arms["A1"]["key"] == arm_key(pl, spec["A1"]) and arms["A3v"]["key"] != arm_key(pl, spec["A3v"])
+        # placeholders only (a driver line may hold JSON), options after the script only, subcommands are not options
+        assert run_arm.fill('x --url {base_url} --body \'{"a": 1}\' {arm}', {"base_url": "U", "port": "1", "out": "O",
+                            "arm": "A"}) == 'x --url U --body \'{"a": 1}\' A'
+        assert driver_options("taskset --cpu-list 0 python3 c.py --url u --n=3") == ["--url", "--n"]
+        assert script_args("python3 bench.py run --url u")[0] == "run"
+        try:
+            select_arms(pl, ["A2"], baseline=True)
+            raise AssertionError("--baseline with --arms was accepted")
+        except SystemExit:
+            pass
+        # SIGTERM to the runner (a closed terminal, a kill): the arm under way is stopped, recorded as exit 3, the
+        # earlier rows stay, and nothing it started is left running
+        sig_out = os.path.join(d, "out-sig")
+        sp_ = os.path.join(d, "plan-sig.json")
+        json.dump(dict({k: v for k, v in plan.items() if not k.startswith("_")}, out=sig_out, drivers=[hang],
+                       driver_timeout_s=120, driver_check=False), open(sp_, "w"))
+        os.makedirs(sig_out, exist_ok=True)
+        json.dump({"arms": [arms["A3"]]}, open(os.path.join(sig_out, "summary.json"), "w"))
+        t = time.time()
+        vp = subprocess.Popen([py, os.path.abspath(__file__), "--plan", sp_, "--arms", "A1", "--force", "--python", py],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        log2 = os.path.join(sig_out, "arms", "A1", "A1-arm.json")
+        while not os.path.exists(os.path.join(sig_out, "arms", "A1", "orchestration.log")) and time.time() - t < 120:
+            time.sleep(0.5)
+        time.sleep(8)                                   # the server is up and the hung driver runs
+        vp.send_signal(signal.SIGTERM)
+        out_, _ = vp.communicate(timeout=120)
+        ss = {a["arm"]: a for a in json.load(open(os.path.join(sig_out, "summary.json")))["arms"]}
+        assert vp.returncode == 3, (vp.returncode, out_[-2000:])
+        assert ss["A1"]["rc"] == 3 and "stopped" in ss["A1"].get("runner_stopped", ""), ss["A1"]
+        assert "A3" in ss, "an earlier row was lost"
+        time.sleep(1)
+        assert not procs_tagged(sig_out + os.sep), procs_tagged(sig_out + os.sep)
+        assert port_free(8097)
+        print(f"validate_local selftest: stop on SIGTERM in {time.time() - t:.0f} s ({log2 if os.path.exists(log2) else 'no arm.json'})")
         assert expert_ram_gib(None) is None
         lg = os.path.join(d, "e.log")
         open(lg, "w").write("x\nstrata generate: resident RAM mode: 12.34 GiB of experts in RAM (page-locked), 5 in the GPU cache\n")

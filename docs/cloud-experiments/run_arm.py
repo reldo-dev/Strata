@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import os
 import shutil
 import signal
@@ -109,6 +110,14 @@ def spill_dir(cfg: dict) -> str | None:
     return None
 
 
+PLACEHOLDER_RE = re.compile(r"\{(base_url|port|out|arm)\}")
+
+
+def fill(line: str, subst: dict) -> str:
+    """The placeholders {base_url} {port} {out} {arm}, and nothing else: a driver line may hold JSON or other braces."""
+    return PLACEHOLDER_RE.sub(lambda m: subst[m.group(1)], line)
+
+
 def run_driver(line: str, env: dict, timeout: float | None) -> tuple[int | str, list[int]]:
     """One driver in a session of its own, so a timeout ends it and everything it started."""
     kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
@@ -166,7 +175,7 @@ def run_arm(a: argparse.Namespace) -> int:
         print(f"run_arm: {a.arm}: ready after {rec['t_ready'] - rec['t_start']:.1f} s", flush=True)
         subst = {"base_url": f"http://127.0.0.1:{a.port}", "port": str(a.port), "out": os.path.abspath(a.out), "arm": a.arm}
         for d in a.driver:
-            line = d.format(**subst)
+            line = fill(d, subst)
             t = time.time()
             print(f"run_arm: {a.arm}: driver: {line}", flush=True)
             drc, dleft = run_driver(line, env, a.driver_timeout)
