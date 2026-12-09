@@ -159,3 +159,9 @@ and 4,096 per slot session, with more taken from the expert cache when a request
 checked). This is the most reusable outside code found: MIT, the same lineage, and the same problem. Limits: it is built for
 sm_120 only, the swap and preempt paths were not read, and it grows GPU-resident K/V. No project grows a host-streamed K/V copy
 on demand (architecture review, problem 6).
+
+
+**Upstream's own open work (revision 3).** The closest "better implementation" may be upstream Strata itself, so the open pull
+requests after the foundation were read too ([architecture review](runtime-architecture-review.md#upstream-pull-requests-after-the-foundation-revision-3)).
+None does what the four experimental patches do. #9037, #8908 and #8712 are opt-in candidates for problem 6, and #9041 for
+problem 7. They are measured as their own arms rather than reimplemented.

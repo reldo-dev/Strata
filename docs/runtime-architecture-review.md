@@ -376,6 +376,33 @@ Neither should be adopted without a trace replay.
 **Smallest change.** Capture one `--dump-routing` trace on real hardware (plan R5). Replay it through `bench_eviction.py` and
 `replay_cache_policy.py`. Change nothing until a policy beats the current one in replay. Keep deferral out of the default path.
 
+## Upstream pull requests after the foundation (revision 3)
+
+Checked on 2026-12-09: the 150 newest upstream pull request heads (#8771-#9072) were fetched, and the 37 that are not in `main`
+and touch the files of these problems were read. All of it is **static**: GPU code was neither built nor run. The host-only
+tests some of them add were built with g++ and run on each pull request's own tree (all passed: `slot_kv_vmm_test` #9037,
+`slot_slim_test` #9038, `batch_read_test` #9041, `page_cache_drop_test` #8985, `kv_lazy_test` #8860, `conversation_cache_test`
+#8782 and #9016, `conversation_spill_test` #9016).
+
+No pull request touches the RAM copy of the one-GPU lend region (`expert_source.cpp:4207-4237`), `plan_lend`
+(`generate.cpp:12736`), the #6533 per-slot checkpoint copy (`generate.cpp:25336-25349`) or the five host tests patch 2 registers.
+
+| Problem | Upstream work | What it means here |
+|---|---|---|
+| 1. Prompt-path reads | #9041 (opt-in `STRATA_BATCH_ITL_TARGET_MS`) caps the loan and each prompt piece to about T ms, only while a slot is decoding. #8919 removes the loan only when every expert fits in VRAM, which an 8 GB card never does. | **Not addressed.** #9041 is a separate arm for problem 7 and could stack with patch 3. |
+| 3. Checkpoint copies | #8961 (on by default): a park with no RAM room drops its retained K/V and goes to the SSD tier; a restore evicts until it fits. #9016 (a large bundle): opt-in `STRATA_SPILL_STREAM` writes to the SSD without a host copy. | **Not addressed.** Neither bounds the #6533 copies or reserves room for copies after the gate. In #8961, read here: `stage_reuse.clear()` (line 15324) is followed by `stage_reuse[k]` (15454), an out-of-range read under a layer split; `estimate = fresh_estimate` (15326) leaves out the stage estimates; and a park sent to the SSD tier skips the physical-RAM floor check (`if (!fits && !park_tier_only)`, 15403). Not a test arm until those are answered. |
+| 4. Park copies | #9016's `STRATA_SPILL_STREAM` | A candidate arm, taken alone (#9016 is about 38,000 lines, too large to check its default path) |
+| 5. Solo and batch sessions | #8876 (on by default) and #9038 (opt-in `STRATA_SLOT_SLIM`) trim about 16-25 MiB per slot at 64K; they conflict with each other. #8908 (`--kv-pool`) shares K/V across sessions. | **Partly, small.** Nothing removes the solo session or the copy into the slot; the "slot 0 is the solo session" design (problem 5) is still open. |
+| 6. K/V on demand | #9037 (opt-in `STRATA_SLOT_KV_ELASTIC`): per-slot VMM K/V for **resident** K/V. #8908 (`--kv-pool`) and #8712's `STRATA_KV_HOST_LAZY` (in #8860 and #8948): **streamed** K/V. #8782's `STRATA_BATCH_KV_GROW` is limited to SM 8.6, so it is off on the 4060. | **Candidates exist.** Which applies depends on whether the reference config streams K/V; not confirmed. |
+
+The four experimental branches:
+- **None is obsolete.** No pull request does what any of them does.
+- All four stack on `3c18849` with no conflict, and each merges cleanly with every pull request above except:
+  - Patch 1 conflicts with #8782, #9065 and #9016 in neighbouring lines of `conversation_cache.hpp` (`drop_oldest`, `drop_superseded`, `put`). This is a text conflict, not a logic one: #9016's rewritten-tail rule never applies to pinned entries, so `room_after_superseded` gives the same answer.
+  - Patch 4 conflicts with #9016 in the includes and helpers before `class ConversationCache`.
+  - Patches 2 and 3 merge cleanly with all of them.
+- If one of those pull requests reaches `main`, the foundation moves (validation plan, "The foundation") and patches 1 and 4 are rebased by hand.
+
 ## What not to build
 
 - **A new inference engine.** No candidate covers GDN-hybrid MoE with CPU/GPU expert splitting on consumer cards better than

@@ -366,6 +366,17 @@ Decide:
   single-request decode loss of two slots on this card. Do it only before deciding on "slot 0 is the solo session"
   (architecture review, problem 5). 2 loads.
 
+Upstream pull requests worth an arm, once R3 and R4 have answered (architecture review, "Upstream pull requests after the
+foundation"). Each would be built with `build_pair.py` as its own experimental tree on `3c18849`
+(`git fetch https://github.com/Niko1221/Strata pull/<N>/head:upr/<N>`, then `--exp upr/<N>` and a new `--out`). Only read
+access to upstream is needed. The unmodified build is the same each time, so its binary and manifest can be reused:
+- **#9041** `STRATA_BATCH_ITL_TARGET_MS`: decode latency while another slot reads a prompt (problem 7). It shrinks the loan only
+  while a slot decodes, so it does not replace patch 3.
+- **#9037** `STRATA_SLOT_KV_ELASTIC` if the reference config keeps K/V resident; **#8712** `STRATA_KV_HOST_LAZY` (from #8860)
+  or **#8908** `--kv-pool` if it streams K/V (problem 6). Check `strata launch --plan` for the K/V placement first.
+- **#9016**'s `STRATA_SPILL_STREAM` alone, for the park copies (problem 4).
+- Not **#8961** until its out-of-range read and its skipped RAM floor are answered: on this computer the floor is the guard.
+
 ## Summary
 
 | Run | Model loads | GPU time | Answers |
