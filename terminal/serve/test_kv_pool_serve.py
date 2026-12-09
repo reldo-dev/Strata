@@ -936,6 +936,7 @@ class Isolation(KvPoolCase):
 
     def one_restart(self, seed):
         """Requests of every kind (slot, solo, pool-refused, preempted, cancelled) and a restart at a random moment."""
+        faulthandler.dump_traceback_later(90, exit=True)        # (per seed: the test's own limit is for one seed's worth)
         rng = random.Random(seed)
         e = self.start(slots=rng.choice([2, 3]), budget=rng.choice([1024, 2048]), step=0.004,
                        more=["--fake-seed", str(seed), "--fake-p-preempt", str(rng.choice([0.0, 0.02])),
