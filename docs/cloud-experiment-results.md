@@ -31,6 +31,7 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E11 | CUDA compile for SM 8.9 without a GPU (revision 4) | `strata` of `3c18849` and of the stack, CUDA 12.9; the two wrapped lend tests | Both compile and link with no error and no new warning; both lend tests build against the real toolkit and pass on the CPU | Real run, compile only |
 | E12 | CUDA compile of the three upstream branches (revision 4) | `strata` of `exp/batch-itl-target`, `exp/kv-host-lazy`, `exp/kv-pool` | All three compile and link beside a fresh unmodified build, settings match, no new warning | Real run, compile only |
 | E13 | The orchestration against the mock engine (revision 5) | `validate_local.py`, `run_arm.py`, `mem_guard.py`, the server with `--engine mock` | A clean arm, a hung driver, a guard stop, a void arm, a server never ready and an escaped daemon each end with the expected exit code and nothing left running. A guard stop used to leave the server and engine running; fixed. | Real run, CPU, mock engine |
+| E14 | The engines kept as a bundle for Ubuntu 24.04 (revision 5) | five engines from one `build_pair.py` run; `make_bundle.py`; `fetch_bundle.sh` | Settings match; engines need at most GLIBC_2.38 and GLIBCXX_3.4.32; the runtime from a 9-package lockfile is byte-identical; fetched from the fork's branch into an empty folder, every checksum matched | Real run, CPU |
 | E15 | #8908 under failure injection, random sequences and sanitizers (revision 5) | `KvPoolManager` with a fake CUDA driver; the branch's `server.py` with a fake engine | 428 injected failures all roll back; ASan and UBSan clean; 10 server findings shown by tests. A larger pool gives a smaller VMM budget; a restart during a pool wait desynchronises the server. | Real run, CPU |
 | E10 | An unmodified and an experimental build from one commit (revision 3) | `build_pair.py` on `3c18849` and `exp/stack-3c18849` | Same settings, both build; the conversation cache test passes 14,408 checks unmodified and 14,422 with the patches | Real run, CPU |
 
@@ -492,6 +493,34 @@ engine running with their memory. With the old `mem_guard.py`, a child in its ow
 --selftest` has the case (a grandchild in its own session that ignores SIGTERM).
 
 Real run, CPU, mock engine. It shows the plumbing works; it measures nothing.
+
+## E14. The engines kept as a bundle for Ubuntu 24.04 (revision 5)
+
+What it checks: that the five engines the plan runs can be kept and moved to the laptop as files that are checked, complete
+and independent of this container. Commands (`S` is the scratch folder, the toolkit as in E11):
+
+```sh
+python3 docs/cloud-experiments/build_pair.py --repo . --out $S/pair-bundle --base 3c18849d1ec6a9d737c05a691b0f339f502da6e5 \
+    --exp stack=exp/stack-3c18849 --exp itl=exp/batch-itl-target --exp kvlazy=exp/kv-host-lazy --exp kvpool=exp/kv-pool \
+    --target strata --jobs 4 [the release --cmake-arg list of the plan, with the toolkit's nvcc]
+python3 docs/cloud-experiments/make_bundle.py --pair $S/pair-bundle --cuda $S/cuda129 --runtime-env $S/cuda-rt \
+    --out $S/bundle-final/strata-validation-3c18849 --repo . --patchelf patchelf --micromamba micromamba --pack $S/pack-final
+```
+
+| Check | Result |
+|---|---|
+| One `build_pair.py` run, five engines | `settings_match` true; every worktree clean. Commits `3c18849d1`, `711ee52f3`, `b2a2ce7bd`, `f6759b2eb`, `33063c79b`. |
+| Library path | Set to `$ORIGIN/../lib` with patchelf; the container's toolkit path is gone. The manifest keeps both SHA-256s of each engine. |
+| `ldd` in a clean environment | Every library from `lib/` or `/lib/x86_64-linux-gnu`; libstdc++ and libgcc_s from the system. |
+| Symbol versions against Ubuntu 24.04 (glibc 2.39, GLIBCXX_3.4.33) | Engines need at most `GLIBC_2.38`, `GLIBCXX_3.4.32`, `CXXABI_1.3.13`; the CUDA libraries at most `GLIBC_2.27`. |
+| `strata --geometry` | `q4_lite` for all five, without a GPU. |
+| The runtime from a lockfile | 9 conda-forge packages (`libcublas 12.9.2.10`, `cuda-cudart 12.9.79` and their dependencies) give libraries byte-identical to the build toolkit's. |
+| Size | The engines, the five servers, the tools: one 67 MiB `.tar.xz` (under GitHub's 100 MiB file limit). The CUDA libraries would add 820 MiB, so they are not in git. |
+| Kept | On the fork's branch `exp/validation-bundle`, with `SHA256SUMS`, `manifest.json`, `runtime-lock.txt`, `toolkit-lock.txt` and `fetch_bundle.sh`. A GitHub release was refused for this session type. |
+| The laptop path, run here | `fetch_bundle.sh` from GitHub into an empty folder: every SHA-256 matched, micromamba (pinned by hash) installed the runtime, all three libraries matched the bundle's checksums, the venv was made, five engines printed `q4_lite`. Then `run_validation.sh --check` ran every check and refused to start for the expected reasons only: no GPU, no model file. |
+
+Real run, CPU, no GPU. What it cannot check: that the NVIDIA driver on the laptop loads these engines and the model. The check
+step's `--geometry` does not touch the GPU, so arm A1's start is the first real load.
 
 ## E15. #8908 (`--kv-pool`) under failure injection, random sequences and sanitizers (revision 5)
 

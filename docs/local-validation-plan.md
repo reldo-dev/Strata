@@ -21,7 +21,8 @@ On the laptop, with Ubuntu 24.04 and the NVIDIA driver installed, production sto
 plugged in:
 
 ```sh
-sh fetch_bundle.sh                       # once: download, check every SHA-256, unpack, make the server's venv
+curl -fsSLO https://raw.githubusercontent.com/reldo-dev/Strata/exp/validation-bundle/fetch_bundle.sh
+sh fetch_bundle.sh                       # once: download, check every SHA-256, unpack, add the CUDA runtime, make the venv
 B=~/strata-validation/strata-validation-3c18849
 sh $B/tools/run_validation.sh $CFG2 $CONC --check   # the checks only; nothing starts
 sh $B/tools/run_validation.sh $CFG2 $CONC           # every arm, then $OUT/summary.md
