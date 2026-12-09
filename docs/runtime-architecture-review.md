@@ -527,6 +527,10 @@ pull request as it is. It runs `exp/kv-pool-fix`:
 - a pool that stays full ends the request with a 503 after three paced tries, and the engine keeps running;
 - the queue deadline and a cancel work during a pool wait;
 - the solo path's "kvpool full" waits instead of a 400.
+- A second, independent review of that fix found four more (E16): an admission could still reach a restarting engine
+  between taking the control lines and the send (a window older than the pool), the queue deadline did not cover the wait
+  for the control lines, a later pass of the same request met a stale deadline, and "kvpool full" without `--batch` was a
+  400. Each is a test now; all four are fixed (`529287e`).
 - In the engine (E17), a session restore the pool cannot hold is refused before any write, instead of ending the engine.
   That needs `--batch 0`, so it is not reachable with the reference config; revision 5 rated it medium for the wrong
   configuration. The preemption shortfall after a pinned-RAM failure is the real need now; rated low.
@@ -570,9 +574,9 @@ in the revision 2 and 3 text above refer to the plan's revision 3. In revision 4
 the branches, engines and configs, revision 3's R3 and R4 become arms A1-A3 (and A7), and R5's upstream work becomes A4-A6. In
 revision 5 the bundle and `validate_local.py` do R1-R3, and the arms keep their names.
 
-1. Done in the cloud: the five engines compile and link for SM 8.9 with CUDA 12.9 and are kept as a checked bundle for Ubuntu
+1. Done in the cloud: the six engines compile and link for SM 8.9 with CUDA 12.9 and are kept as a checked bundle for Ubuntu
    24.04 (cloud results, E11, E12, E14); the orchestration was dry-run against the mock engine (E13); #8908's policy code and
-   server handling have CPU tests (E15); #8908's request isolation and exhaustion are fixed on `exp/kv-pool-fix` (E16, E17).
+   server handling have CPU tests (E15); #8908's request isolation and exhaustion are fixed on `exp/kv-pool-fix` (E16, E17), and a second review of the fix and one of the runner were proven by runs and fixed (E16, E19).
 2. On the laptop (plan, "The single command"): `--check`, which also runs `conctest2.py`'s command line against the mock
    engine; then `--baseline` (A1, one load); then `--resume` (A2-A6) and the summary.
 3. A1-A3 (three loads, `conctest2.py` unchanged in each): the Ubuntu reference, the stack's default path with the recurrent-state

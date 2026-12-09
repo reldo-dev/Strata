@@ -5,7 +5,8 @@ Date: 2026-12-09. Foundation: upstream `Niko1221/Strata` main at `3c18849d1ec6a9
 Revision 6 changes three things. Arm A6 now runs a corrected K/V pool (`exp/kv-pool-fix`): the pull request's server could
 hand one request's tokens to another (cloud results E16). The pull request as it is stays in the bundle as `kvpool` and runs
 only when asked (`--arms A6-orig`). The script now runs `conctest2.py`'s real command line against the mock engine before any
-model loads, and `--baseline` runs A1 alone first. A2, A3 and A4 are void, like A5 and A6, when their setting never acts.
+model loads, and `--baseline` runs A1 alone first. A2, A3 and A4 are void, like A5 and A6, when their setting never acts. An
+adversarial review of the runner found 12 ways to break it, each shown by a run; all are fixed (cloud results E19).
 
 Revision 5 made the local run one command. The engines are built in the cloud and kept as a checked bundle. One script checks
 the computer, runs every arm with the memory guard, and writes one summary. The script was dry-run here against the server's mock
@@ -47,7 +48,9 @@ byte for byte against the bundle's checksums. It needs `git`, `curl`, `xz`, `bzi
 Its options are not known here: if they are not `--url URL --out PREFIX`, edit the `"drivers"` line of the plan file
 (`tools/validate-plan.example.json`) once. `--check` tells you: it fails on an option that `conctest2.py --help` does not list,
 and on an argument error when it runs. If a run stops halfway, the same command with `--resume` keeps the arms that finished
-cleanly. `--arms A1,A6` runs only those.
+cleanly, with the same engine file and the same settings; an arm whose engine or settings changed runs again. `--arms A1,A6`
+runs only those. Ctrl-C, or closing the terminal, stops the arm under way with everything it started, records it as exit 3
+and keeps the other rows. Watching a log with `tail -f` while an arm runs is safe.
 
 The engines are on a branch, not a GitHub release, because this cloud session may not create releases. The CUDA libraries are
 not in git (cuBLAS alone is 715 MiB); the lockfile and the checksums make them reproducible instead.
@@ -56,7 +59,7 @@ What the bundle holds (cloud results, E14):
 
 | Part | What it is |
 |---|---|
-| `base/`, `stack/`, `itl/`, `kvlazy/`, `kvpool/`, `kvpoolfix/` | The six engines (`strata`), built here from their commits by one `build_pair.py` run with the release settings for SM 8.9 and CUDA 12.9. The library path is set to the bundle's `lib/`. `kvpool` is pull request #8908 as it is (`exp/kv-pool`, `33063c7`); `kvpoolfix` is the corrected one (`exp/kv-pool-fix`, `864f933`). Their names, commits and SHA-256s are in the manifest, so the two are never confused. |
+| `base/`, `stack/`, `itl/`, `kvlazy/`, `kvpool/`, `kvpoolfix/` | The six engines (`strata`), built here from their commits by one `build_pair.py` run with the release settings for SM 8.9 and CUDA 12.9. The library path is set to the bundle's `lib/`. `kvpool` is pull request #8908 as it is (`exp/kv-pool`, `33063c7`); `kvpoolfix` is the corrected one (`exp/kv-pool-fix`, `529287e`; its engine is the same file as at `864f933`). Their names, commits and SHA-256s are in the manifest, so the two are never confused. |
 | `lib/` | The CUDA runtime libraries the engines load: `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` (12.9), added by `fetch_bundle.sh` and checked against `SHA256SUMS`. The driver's `libcuda.so.1` comes with the NVIDIA driver. |
 | `runtime-lock.txt`, `toolkit-lock.txt` | The runtime's 9 conda-forge packages, and the whole build toolkit's 35, each with its MD5: the same libraries, or the same compiler, can be installed again. |
 | `src/NAME/terminal/` | The server of each build's commit. A6 runs `src/kvpoolfix/`'s server; A6-orig runs `src/kvpool/`'s. |

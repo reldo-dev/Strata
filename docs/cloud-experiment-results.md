@@ -33,9 +33,10 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E13 | The orchestration against the mock engine (revision 5) | `validate_local.py`, `run_arm.py`, `mem_guard.py`, the server with `--engine mock` | A clean arm, a hung driver, a guard stop, a void arm, a server never ready and an escaped daemon each end with the expected exit code and nothing left running. A guard stop used to leave the server and engine running; fixed. | Real run, CPU, mock engine |
 | E14 | The engines kept as a bundle for Ubuntu 24.04 (revision 5) | five engines from one `build_pair.py` run; `make_bundle.py`; `fetch_bundle.sh` | Settings match; engines need at most GLIBC_2.38 and GLIBCXX_3.4.32; the runtime from a 9-package lockfile is byte-identical; fetched from the fork's branch into an empty folder, every checksum matched | Real run, CPU |
 | E15 | #8908 under failure injection, random sequences and sanitizers (revision 5) | `KvPoolManager` with a fake CUDA driver; the branch's `server.py` with a fake engine | 428 injected failures all roll back; ASan and UBSan clean; 10 server findings shown by tests. A larger pool gives a smaller VMM budget; a restart during a pool wait desynchronises the server. | Real run, CPU |
-| E16 | #8908's request isolation, fixed on a separate branch (revision 6) | `exp/kv-pool-fix`'s `server.py` against the fake pooled engine | The pull request's server gave one request's tokens to another after a restart during a pool wait, and inside a reply under random restarts. Fixed: 42 tests pass (3 known non-isolation findings stay marked), 200 random restart sequences and 300 random load sequences clean, the 14 batch-server test files 186/186 | Real run, CPU, fake engine |
+| E16 | #8908's request isolation, fixed on a separate branch (revision 6) | `exp/kv-pool-fix`'s `server.py` against the fake pooled engine | The pull request's server gave one request's tokens to another after a restart during a pool wait, and inside a reply under random restarts. Fixed, then four more findings of a second review fixed: 46 tests pass (3 known non-isolation findings stay marked), 200 random restart sequences and 300 random load sequences clean, the 14 batch-server test files 186/186 | Real run, CPU, fake engine |
 | E17 | Pool exhaustion without ending the engine (revision 6) | every `--kv-pool` failure path in `generate.cpp`; `KvPoolManager` tests | One path ended the engine (a session restore the pool cannot hold, `--batch 0` only); fixed to refuse. Preemption's shortfall after an allocation failure fixed. Tests 150 seeds, ASan and UBSan clean; the engine compiles, not run on a GPU | Real run, CPU; compile only |
 | E18 | The runner checks the driver's arguments, and a baseline-only mode (revision 6) | `validate_local.py` with the mock engine; the bundle rebuilt with six engines | A wrong option and a usage error stop the run before any model loads; `--baseline` then `--resume` runs A1 alone, then the rest; the six-engine bundle fetched from GitHub passes every check this container can pass | Real run, CPU, mock engine |
+| E19 | An adversarial review of the runner, proven by runs (revision 6) | `validate_local.py`, `run_arm.py` with the mock engine and the reviewer's fake drivers | 12 findings (a helper left running, lost rows, a stale `--resume`, no stop on SIGTERM, a killed `tail -f`, false option failures, a path with a space, the wrong `from:` budget, an unchecked server path, braces, a leaked `--help` helper, `--baseline --arms`). All 12 fixed; each reproduction rerun behaves as intended | Real run, CPU, mock engine |
 | E10 | An unmodified and an experimental build from one commit (revision 3) | `build_pair.py` on `3c18849` and `exp/stack-3c18849` | Same settings, both build; the conversation cache test passes 14,408 checks unmodified and 14,422 with the patches | Real run, CPU |
 
 ## E0. The CPU test preset
@@ -582,6 +583,9 @@ changed. The fix is on `exp/kv-pool-fix`, which is `exp/kv-pool` plus both test 
 
 - `81da56f` **[Other]**: `terminal/serve/server.py` only.
 - `864f933` **[Engine]**: the exhaustion fix of E17.
+- `5589824` **[Other]**: a hang limit per random restart seed in the tests.
+- `529287e` **[Other]**: four more server fixes, from an independent review of `81da56f` (below). The bundle's `kvpoolfix`
+  server is this commit. Its engine is the same file as at `864f933`.
 
 **The bug.** After "ERR BGEN: kvpool full" the server gives its slot and the control lines back and waits for another slot
 to release room. Then it tries again.
@@ -605,6 +609,21 @@ The same commit fixes the other server findings of E15:
 - "ERR GEN: kvpool full" on the solo path waits like a slot admission, instead of a 400;
 - the overflow error without `--batch` raises `EngineKvPoolOverflow`.
 
+**The second review.** A second agent was given `81da56f` and asked to break it, and to prove each finding with a run
+(pstack's `interrogate`, applied by hand). It reported four. Each is now a test that fails on `81da56f` and passes on
+`529287e`:
+- **A restart between taking the control lines and the send.** `restart()` sets the new engine process first and moves the
+  engine generation only once the engine is ready. An admission sent in between went to the new engine while the request
+  read the old engine's queues, and the next request read its answer. Admissions now go through `_send_for(born, …)`, which
+  refuses a send to another generation, or while a restart is under way. This window is older than the pool: the pull
+  request's parent shows it too.
+- **The queue deadline.** It applied only inside the pool wait. A refused request with a 1 s deadline waited 9.4 s behind
+  another request's prompt read, and could then still run. It now applies to every wait of a refused request that has no
+  output yet: the control lines, a slot, the pool.
+- **A stale pool deadline.** A later pass on the same request (the thinking-budget wrap-up) failed with `QueueWaitExpired` at its
+  first refusal. The deadline is now dropped once the request is admitted.
+- **No `--batch`.** "ERR GEN: kvpool full" was a 400. It is now a 503 with Retry-After, as with `--batch`.
+
 Three findings stay marked `expectedFailure`, because they are not ownership bugs: F5 (a preempted request has no priority
 over a later one), F8 (a server-side stop frees the slot's cached conversation) and F11 (a waiting request is not counted
 in the status).
@@ -615,6 +634,10 @@ in the status).
 - a restart during a solo leg;
 - a cancel while waiting, then a restart;
 - a pool that stays full: a 503, the same engine process, and exact replies after;
+- a restart between taking the control lines and the send, at two points;
+- the queue deadline while a refused request waits for the control lines;
+- a later pass on the same request after a pool wait;
+- "kvpool full" without `--batch` over HTTP (a 503);
 - seeded random restarts (`STRATA_KVPOOL_RESTART_SEEDS`, 8 by default): 3-6 requests of every kind (slot, solo,
   pool-refused, preempted, cancelled), then a restart at a random moment.
 
@@ -624,13 +647,14 @@ Every test checks four things:
 - the next two requests read exactly their own replies;
 - slots, claims, waiters and the control lock are free, with no frame dropped as stale.
 
-| Run | Pull request's server (`cc84a47`) | Fixed server (`81da56f`) |
-|---|---|---|
-| `test_kv_pool_serve.py`, all | 29 passed, 10 known failures (E15) | 42 passed, 3 known failures (F5, F8, F11), 59 s |
-| `Isolation`, 24 random restart seeds | Requests that never end; a `ValueError` instead of a 503; another request's tokens in a reply, for example `320058, 326000` (a request with seed 13 started its reply inside one with seed 10) and a next request whose first token was another request's | 6 passed |
-| `test_random_restarts`, 200 seeds | not run | passed, 155 s |
-| `test_random_sequences`, 300 seeds (1000-1299) | 500 seeds passed (E15), with finding F14 allowed by the check | passed, 179 s |
-| The 14 batch-server test files | 186 passed (E15) | 186 passed, 7,030 subtests, 147 s |
+| Run | Pull request's server (`cc84a47`) | First fix (`81da56f`) | Fixed server (`529287e`) |
+|---|---|---|---|
+| `test_kv_pool_serve.py`, all | 29 passed, 10 known failures (E15) | 42 passed, 3 known failures (F5, F8, F11), 59 s | 46 passed, 3 known failures |
+| The four tests of the second review, each run alone | not run | 4 fail | 4 pass |
+| `Isolation`, 24 random restart seeds | Requests that never end; a `ValueError` instead of a 503; another request's tokens in a reply, for example `320058, 326000` (a request with seed 13 started its reply inside one with seed 10) and a next request whose first token was another request's | 6 passed | passed |
+| `test_random_restarts`, 200 seeds | not run | passed, 155 s | passed, 142 s |
+| `test_random_sequences`, 300 seeds | 500 seeds passed (E15), with finding F14 allowed by the check | passed (seeds 1000-1299), 179 s | passed (seeds 2000-2299), 181 s |
+| The 14 batch-server test files | 186 passed (E15) | 186 passed, 7,030 subtests, 147 s | 186 passed |
 
 Real run, CPU, with the fake pooled engine. Not run: the real engine with `--kv-pool`, any GPU.
 
@@ -689,17 +713,58 @@ first. `validate_local.py --selftest`, against the server's mock engine:
 The check costs about 3 s per driver line, plus the driver's own run against the mock engine (at most 90 s). Real run, CPU,
 mock engine. `conctest2.py` itself is not in the repository, so its own options are checked only on the laptop.
 
-**The bundle, revision 6.** `build_pair.py` was run again with a sixth engine, `kvpoolfix` (`exp/kv-pool-fix` at `864f933`).
+**The bundle, revision 6.** `build_pair.py` was run again with a sixth engine, `kvpoolfix` (`exp/kv-pool-fix` at `864f933`;
+later rebuilt at `529287e`, which changes only the server: the engine is the same file, `969b95ff…`).
 - The other five were reused byte for byte: the same SHA-256s as in E14.
 - `settings_match` is true, and every worktree is clean.
 - `kvpoolfix` needs the same symbol versions as the others (at most `GLIBC_2.38`, `GLIBCXX_3.4.32`) and prints `q4_lite`.
-- The archive is now 76 MiB, on `exp/validation-bundle` at `14afa81`.
+- The archive is now 76 MiB, on `exp/validation-bundle` (`14afa81`; `3e79d95` with the `529287e` server and the runner
+  fixes of E19).
 
 Then the laptop path was repeated here:
 - `fetch_bundle.sh` from GitHub into an empty folder: every checksum matched, the CUDA libraries included, and all six
   engines ran `--geometry`.
 - `run_validation.sh --check` from that copy: all six engines' checks and the driver check passed.
 - It refused to start only for the reasons this container gives: no GPU, no model file, a small disk.
+
+## E19. An adversarial review of the runner, proven by runs (revision 6)
+
+What it checks: that the runner keeps its promises when someone tries to break it. The promises are these:
+- one command runs the arms;
+- the drivers' arguments are checked before any model loads;
+- each arm is isolated and cleaned up;
+- the rows of arms not run now are kept;
+- the summary says which arm failed and why.
+
+A separate agent was given only the runner and asked to break it. It had to prove each finding with a run (pstack's
+`interrogate`, applied by hand, nothing installed). It used the mock engine and fake drivers. It reported 12 findings and
+dropped 8 attempts that did not fail. The 12 were fixed in `672a9c7`. Then each reproduction was run again, with the
+reviewer's own fake drivers, against the fixed runner:
+
+| # | Finding (before) | After the fix (rerun) |
+|---|---|---|
+| 1 | A helper that a driver starts in its own session outlived the driver check and every arm, and the arms passed | The check warns; each arm that leaves one is exit 7 with it named; 0 left running |
+| 2 | An arm that could not start (exit 9) wiped the rows of the arms not asked for | The other rows are kept: A1 9, A2 0, A3 0 |
+| 3 | `--resume` kept a row after the engine file was rebuilt | Rerun: the row's engine SHA-256 now matches the manifest |
+| 4 | SIGTERM to the runner left the arm running, with no summary | Exit 3; the arm is recorded; the port is free; 0 processes left |
+| 5 | `tail -f` of an arm's log was killed, and the arm failed with exit 7 | A1 exit 0; the `tail` keeps running |
+| 6 | A subcommand driver (`sub.py bench --url …`) and a wrapper (`taskset --cpu-list 0 …`) failed the option check | The subcommand gets a warning; the wrapper passes; both runs against the mock engine pass |
+| 7 | A tools folder with a space in its path failed every arm | A1 exit 0, both drivers 0 |
+| 8 | `"expert_budget": "from:A1"` took another arm's value when A1 logged none | Refused: exit 9, "A1's expert RAM is not known" |
+| 9 | An arm's own `server` path was never checked; a wrong one showed hours later as "never ready" | The check of that arm's `server.py` fails before anything starts |
+| 10 | A driver line with JSON braces crashed the checks | No traceback; the checks run and report the line |
+| 11 | The `--help` probe left a non-argparse driver's helper running | 0 left |
+| 12 | `--baseline --arms A2` ran A1 without a word | An error: give one or the other |
+
+How it is fixed, in short:
+- Every process of an arm carries `STRATA_VALIDATION_TAG` in its environment, and the leftover sweep finds them by it. It no
+  longer matches command lines that name the arm folder, so a user's `tail -f` is safe.
+- Each row stores its arm's settings, the drivers and the engine's SHA-256, and `--resume` compares them.
+- The runner stops the arm in order on SIGTERM, SIGHUP or Ctrl-C.
+- Placeholders are replaced by name only.
+
+The selftest gained a SIGTERM case and passes. The rerun took about 4 minutes. Real run, CPU, mock engine. With `conctest2.py`
+itself, only the laptop can show cases 1 and 6.
 
 ## Patch 3: one-GPU lend reservation (revision 2)
 
