@@ -372,6 +372,24 @@ int split_lend_reserve_percent(const char* env, std::string* why) {
     return 100;
 }
 
+int single_lend_reserve_percent(const char* env, std::string* why) {
+    auto say = [&](const std::string& s) { if (why != nullptr) *why = s; };
+    if (env != nullptr && env[0] != '\0') {
+        const std::string v(env);
+        if (v == "full") { say("STRATA_SINGLE_LEND_RESERVE=full"); return 100; }
+        char* end = nullptr;
+        const long n = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && n >= 0 && n <= 100) {
+            say(std::string("STRATA_SINGLE_LEND_RESERVE=") + v);
+            return (int) n;
+        }
+        say(std::string("STRATA_SINGLE_LEND_RESERVE=") + v + " is not understood: off");
+        return 0;
+    }
+    say("off, the default");
+    return 0;
+}
+
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {
     if (in == out || in >= offsets.size() || out >= offsets.size() || offsets[in] == kNoCacheComplement ||
         offsets[out] != kNoCacheComplement) return false;
@@ -1727,6 +1745,8 @@ void FileExpertSource::close() {
     complement_ready_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
+    single_lend_reserved_bytes_ = 0;
+    single_lend_displaced_ = 0;
     if (!maps_.empty()) {
         for (Map& m : maps_) {
 #if defined(_WIN32)
@@ -4183,7 +4203,66 @@ bool FileExpertSource::pin_cache_complement(
                 if (stage_lend_reserve >= budget_bytes) break;
             }
         }
-        const uint64_t comp_cap = budget_bytes - stage_lend_reserve;
+        // EXPERIMENTAL, opt-in (STRATA_SINGLE_LEND_RESERVE): the #6583 reservation on one GPU.  With the setting unset
+        // nothing below runs and the copy is the one the release builds.  With it set, the first `percent` of the lend
+        // region (highest slot first, the order the borrowing takes them) is reserved before the ranked complement, which
+        // the lend loop further down then fills.  The bytes come out of the complement's coldest tail, which decode reads;
+        // the dry pass counts those experts so the log says what decode gives up.
+        uint64_t single_lend_reserve = 0;
+        single_lend_reserved_bytes_ = 0;
+        single_lend_displaced_ = 0;
+        const bool single_lend = stage_lend_regions_.empty() && lend_from_slot >= 0 && lend_from_slot < n_slots &&
+                                 additional_gpu_pairs.empty();
+        int single_percent = 0;
+        std::string single_why;
+        if (single_lend) single_percent = detail::single_lend_reserve_percent(std::getenv("STRATA_SINGLE_LEND_RESERVE"), &single_why);
+        int64_t single_take = 0, single_region = 0;
+        if (single_percent > 0) {
+            std::vector<size_t> order;   // the pairs in the lend region, highest slot first (as the lend loop below)
+            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
+                if (pair_slot[i] >= lend_from_slot && pair_slot[i] < n_slots) order.push_back(i);
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
+            single_region = (int64_t) order.size();
+            const size_t take = (order.size() * (size_t) single_percent + 99) / 100;
+            const uint64_t room = budget_bytes - stage_lend_reserve;
+            for (size_t k = 0; k < take; ++k) {
+                const uint64_t b = layer_blob_bytes_[(size_t) primary_gpu_pairs[order[k]].first];
+                if (b > room - single_lend_reserve) break;   // the lend loop stops at the same pair
+                single_lend_reserve += b;
+                ++single_take;
+            }
+        }
+        const uint64_t comp_cap = budget_bytes - stage_lend_reserve - single_lend_reserve;
+        if (single_lend_reserve > 0 && rank != nullptr) {
+            // the dry pass: what the ranked complement would have kept without the reservation
+            const uint64_t cap0 = budget_bytes - stage_lend_reserve;
+            std::vector<uint8_t> seen(offsets.size(), 0);
+            uint64_t at0 = 0, at1 = 0;
+            int64_t held0 = 0, held1 = 0;
+            for (const auto& pr : *rank) {
+                if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
+                const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                if (offsets[i] == kNoComplement || seen[i]) continue;
+                seen[i] = 1;
+                const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
+                if (b <= cap0 - at0) { at0 += b; ++held0; }
+                if (b <= comp_cap - at1) { at1 += b; ++held1; }
+            }
+            single_lend_displaced_ = held0 - held1;
+            std::fprintf(stderr, "FileExpertSource: EXPERIMENTAL one-GPU lend reservation (%s): %lld of the lend region's %lld "
+                                 "slots, %.2f GiB, reserved before the complement; the complement keeps %lld fewer ranked experts "
+                                 "(%.2f GiB) that decode now reads from the files\n",
+                         single_why.c_str(), (long long) single_take, (long long) single_region,
+                         (double) single_lend_reserve / 1073741824.0, (long long) single_lend_displaced_,
+                         (double) (at0 - at1) / 1073741824.0);
+        } else if (single_lend_reserve > 0) {
+            std::fprintf(stderr, "FileExpertSource: EXPERIMENTAL one-GPU lend reservation (%s): %lld of the lend region's %lld "
+                                 "slots, %.2f GiB, reserved before the complement (no expert profile: the complement keeps no "
+                                 "ranked expert either way)\n",
+                         single_why.c_str(), (long long) single_take, (long long) single_region,
+                         (double) single_lend_reserve / 1073741824.0);
+        }
+        single_lend_reserved_bytes_ = single_lend_reserve;
         uint64_t at = 0;
         int64_t held = 0;
         if (rank != nullptr)
@@ -4197,7 +4276,7 @@ bool FileExpertSource::pin_cache_complement(
                 at += b;
                 ++held;
             }
-        if (what_fits && held == 0 && stage_lend_reserve == 0) {   // #467: nothing to keep - the caller's plain mmap fallback, not an empty copy
+        if (what_fits && held == 0 && stage_lend_reserve == 0 && single_lend_reserve == 0) {   // #467: nothing to keep - the caller's plain mmap fallback, not an empty copy
             err = "FileExpertSource: available memory cannot hold any expert of the complement";
             return false;
         }

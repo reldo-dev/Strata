@@ -12921,7 +12921,13 @@ int main(int argc, char** argv) {
             // budget path (sized by available memory) instead of none: the misses outside it read the same file bytes
             // the mmap fallback reads, so the answers are unchanged.  Nothing pinned: the old fallback below.
             whole_err = err;
-            resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, -1, o.resident_headroom,
+            // EXPERIMENTAL, UNCOMPILED IN REVIEW (no CUDA toolkit where it was written): with the opt-in
+            // STRATA_SINGLE_LEND_RESERVE set, the soft fallback keeps the prompt path's lend region too, so the
+            // one-GPU reservation reaches this path.  Unset: -1, the released call.
+            const int64_t soft_lend_from =
+                stage_pairs.empty() && strata::core::detail::single_lend_reserve_percent(std::getenv("STRATA_SINGLE_LEND_RESERVE")) > 0
+                    ? lend_from : -1;
+            resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, soft_lend_from, o.resident_headroom,
                                                    strata::core::FileExpertSource::kResidentWhatFits, &rank_all);
             if (resident_ok)
                 std::fprintf(stderr, "strata generate: WARNING: the whole resident RAM mode does not fit (%s); %.2f "

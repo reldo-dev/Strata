@@ -196,6 +196,15 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
 /// "0" none (the complement first, as before #6583), "1".."99" that percent, anything else or unset: all (100).  `why` (optional) says which rule decided.
 int split_lend_reserve_percent(const char* env, std::string* why = nullptr);
 
+/// EXPERIMENTAL, opt-in: the one-GPU form of the #6583 reservation.  On one GPU under a RAM budget the ranked complement
+/// fills first and the prompt path's lend region gets what is left, so a tight budget can leave lent slots to be re-read
+/// from the files on every prompt chunk.  This reserves the first `percent` of the lend region (highest slot first, the
+/// slots a short prompt borrows) BEFORE the complement is filled.  The bytes come out of the complement's coldest tail,
+/// which decode reads: the cost is the one #7089 measured on splits.  `env` is STRATA_SINGLE_LEND_RESERVE: unset, empty,
+/// "0", "off" or anything not understood: 0 (off, the released behaviour); "full": 100; "1".."100": that percent.
+/// `why` (optional) says which rule decided.
+int single_lend_reserve_percent(const char* env, std::string* why = nullptr);
+
 }  // namespace detail
 
 
@@ -829,6 +838,10 @@ public:
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
+    /// EXPERIMENTAL (STRATA_SINGLE_LEND_RESERVE): the bytes the one-GPU lend reservation took from the budget before the
+    /// complement, and the ranked complement experts it pushed out of the copy (decode reads those from the files).
+    uint64_t single_lend_reserved_bytes() const { return single_lend_reserved_bytes_; }
+    int64_t single_lend_displaced() const { return single_lend_displaced_; }
 
     // ---- the resident RAM mode and the adaptive tier.  A swap puts `in` (held here) into a GPU slot and evicts
     // `out` (held only by that slot).  Before the slot is overwritten the caller copies it back into an exchange
@@ -1300,6 +1313,8 @@ private:
     bool complement_ready_ = false;
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
+    uint64_t single_lend_reserved_bytes_ = 0;   // EXPERIMENTAL: see single_lend_reserved_bytes()
+    int64_t single_lend_displaced_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
     bool budget_automatic_ = false;           ///< budget_is_automatic
     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
