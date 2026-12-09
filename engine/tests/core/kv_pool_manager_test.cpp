@@ -1150,7 +1150,7 @@ void suite_preempt() {
                             3, 0, KvPoolPreemptPolicy::cheapest, 64, 2);
     CHECK(d.victim == 1 && std::string(d.reason) == "cheapest_multi");
     // a shortfall of 0 (ensure_owner failed for want of host RAM, not budget): the cheapest slot goes, even one that is
-    // not the grower (finding F5, generate.cpp:18809-18812)
+    // not the grower (finding F5; generate.cpp now passes kv_pool_preempt_shortfall, see suite_exhaustion)
     d = kv_pool_pick_victim({cand(0, 1, 42000, 22, 62, 0, 500, true), cand(1, 2, 300, 10, 52, 0, 500, false)}, 0, 0,
                             KvPoolPreemptPolicy::cheapest, 64, 2);
     CHECK(d.victim == 1);
@@ -1188,6 +1188,110 @@ void suite_preempt() {
     CHECK(h.check("ram pressure") == 0);
     h.mgr.shutdown();
     clean_after("preempt");
+}
+
+/// Exhaustion must end a request, never the engine.  generate.cpp cannot run here; these check the two properties its
+/// fixes rely on (exp/kv-pool-fix-engine):
+/// - RESTORE <path> now calls ensure_owner(0, file tokens) before any device write and refuses (SERR memory) when
+///   it fails.  That is safe only if a failed ensure_owner leaves the live owner 0 exactly as it was.
+/// - Decode-time preemption takes its shortfall from kv_pool_preempt_shortfall: inside the budget (an allocation
+///   failed) the shortfall is the whole remaining need, not 0.
+void suite_exhaustion() {
+    std::printf("== exhaustion (RESTORE pre-check, preemption shortfall)\n");
+    using strata::core::KvPoolPreemptCandidate;
+    using strata::core::KvPoolPreemptPolicy;
+    using strata::core::kv_pool_pick_victim;
+    using strata::core::kv_pool_preempt_shortfall;
+    {
+        // --batch 0 (one owner), --max-context 65536, --kv-pool-tokens 49152: the live session holds 12,000 tokens
+        Harness h;
+        CHECK(h.init(ref_geometry(), ref_config(49152, 1)));
+        std::string e;
+        CHECK(h.mgr.ensure_owner(0, 12016, e));
+        const int64_t slabs0 = h.mgr.host_slabs_mapped(0);
+        const int64_t idx0 = h.mgr.idx_chunks_mapped(0);
+        CHECK(slabs0 == 6 && h.mgr.gdn_mapped(0));
+        for (int64_t si = 0; si < slabs0; ++si) write_tag(h, 0, si, 0xC0DE0000ull + (uint64_t) si);
+        auto live_intact = [&](const char* where) {
+            bool ok = h.mgr.host_slabs_mapped(0) == slabs0 && h.mgr.idx_chunks_mapped(0) == idx0 && h.mgr.gdn_mapped(0);
+            for (int64_t si = 0; ok && si < slabs0; ++si) ok = read_tag(h, 0, si) == 0xC0DE0000ull + (uint64_t) si;
+            if (!ok) std::printf("   live session changed after %s\n", where);
+            return ok && h.check(where) == 0;
+        };
+        // a session file of 60,000 tokens: longer than the pool (validation passes: it is inside --max-context)
+        CHECK(!h.mgr.can_ever_fit(60000));
+        CHECK(!h.mgr.ensure_owner(0, 60000, e) && e == "kvpool full");
+        CHECK(live_intact("file longer than the pool"));
+        // pinned RAM runs out at the second new slab of a 42,000-token file
+        fk::arm(fk::HostAlloc, 2);
+        CHECK(!h.mgr.ensure_owner(0, 42000, e) && e != "kvpool full");
+        fk::disarm();
+        CHECK(live_intact("cudaHostAlloc failure"));
+        // VRAM for the index runs out (the first new cuMemCreate of the file's index rows)
+        CHECK(h.mgr.compute_need(0, 42000).extra_vmm_chunks > 0);
+        fk::arm(fk::MemCreate, 1);
+        CHECK(!h.mgr.ensure_owner(0, 42000, e));
+        fk::disarm();
+        CHECK(live_intact("cuMemCreate failure"));
+        // and a file that fits still goes in afterwards, the live cells kept
+        CHECK(h.mgr.ensure_owner(0, 42000, e) && h.mgr.host_slabs_mapped(0) == 21);
+        for (int64_t si = 0; si < slabs0; ++si) CHECK(read_tag(h, 0, si) == 0xC0DE0000ull + (uint64_t) si);
+        CHECK(h.check("restore fits") == 0);
+        h.mgr.shutdown();
+        clean_after("restore pre-check");
+    }
+    {
+        // the shortfall over the budget is what the old inline formula gave (the reference pair at 45,057 tokens)
+        Harness h;
+        CHECK(h.init(ref_geometry(), ref_config(65536)));
+        std::string e;
+        CHECK(h.mgr.ensure_owner(0, 42016, e) && h.mgr.transfer_owner(0, 1, 42000, e));
+        CHECK(h.mgr.ensure_owner(0, 19472, e) && h.mgr.transfer_owner(0, 2, 19456, e));
+        CHECK(!h.mgr.ensure_owner(1, 45057, e) && e == "kvpool full");
+        auto st = h.mgr.stats();
+        auto need = h.mgr.compute_need(1, 45057);
+        auto s = kv_pool_preempt_shortfall(st, need);
+        CHECK(!s.alloc_failed);
+        CHECK(s.slabs == std::max<int64_t>(0, need.extra_slabs - (st.budget_slabs - st.used_slabs)));
+        CHECK(s.vmm_chunks == std::max<int64_t>(0, need.extra_vmm_chunks - (st.budget_vmm_chunks - st.used_vmm_chunks)));
+        CHECK(s.slabs + s.vmm_chunks > 0);
+        // inside the budget, pinned RAM gone: the shortfall used to be 0 and is now the whole need
+        CHECK(h.mgr.release_owner(2) == 10);
+        CHECK(h.mgr.can_fit(1, 45057));
+        fk::arm(fk::HostAlloc, 1, true);
+        CHECK(!h.mgr.ensure_owner(1, 45057, e) && e != "kvpool full");
+        fk::disarm();
+        st = h.mgr.stats();
+        need = h.mgr.compute_need(1, 45057);
+        s = kv_pool_preempt_shortfall(st, need);
+        CHECK(s.alloc_failed && s.slabs == need.extra_slabs && s.vmm_chunks == need.extra_vmm_chunks && s.slabs > 0);
+        CHECK(h.check("shortfall") == 0);
+        h.mgr.shutdown();
+        clean_after("shortfall");
+    }
+    {
+        // what the true shortfall changes in the choice: a cheap candidate that would give back nothing is no
+        // longer taken for a grower that still needs a slab (synthetic: an active slot holds a slab in practice)
+        auto cand = [](int slot, uint64_t seq, int64_t cost, int64_t slabs, int64_t vmm, bool grower) {
+            KvPoolPreemptCandidate c;
+            c.slot = slot; c.admit_seq = seq; c.recompute_cost = cost; c.slabs = slabs; c.vmm_chunks = vmm;
+            c.produced = 500; c.is_grower = grower;
+            return c;
+        };
+        const std::vector<KvPoolPreemptCandidate> cs = {cand(0, 1, 42000, 22, 62, true), cand(1, 2, 100, 0, 0, false),
+                                                        cand(2, 3, 300, 10, 52, false)};
+        CHECK(kv_pool_pick_victim(cs, 0, 0, KvPoolPreemptPolicy::cheapest, 64, 2).victim == 1);   // the old zero
+        strata::core::KvPoolStats st;
+        st.budget_slabs = 32; st.used_slabs = 31; st.budget_vmm_chunks = 114; st.used_vmm_chunks = 100;
+        strata::core::KvPoolNeed need;
+        need.extra_slabs = 1;
+        const auto s = kv_pool_preempt_shortfall(st, need);
+        CHECK(s.alloc_failed && s.slabs == 1 && s.vmm_chunks == 0);
+        CHECK(kv_pool_pick_victim(cs, s.slabs, s.vmm_chunks, KvPoolPreemptPolicy::cheapest, 64, 2).victim == 2);
+        need.extra_slabs = 2;   // over the budget by one: unchanged
+        const auto s2 = kv_pool_preempt_shortfall(st, need);
+        CHECK(!s2.alloc_failed && s2.slabs == 1 && s2.vmm_chunks == 0);
+    }
 }
 
 /// The seeded random sequence.
@@ -1541,6 +1645,7 @@ int main(int argc, char** argv) {
     suite_release_reuse();
     suite_snapshot_copy();
     suite_preempt();
+    suite_exhaustion();
     suite_random(seeds, steps);
     std::printf("kv_pool_manager_test: %s (%d failures)\n", g_fails == 0 ? "PASS" : "FAIL", g_fails);
     return g_fails == 0 ? 0 : 1;

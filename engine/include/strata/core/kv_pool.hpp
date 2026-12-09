@@ -268,6 +268,29 @@ struct KvPoolPreemptDecision {
     const char* reason = "none";  ///< "lifo", "cheapest", "cheapest_multi", "fallback_lifo"
 };
 
+/// What decode-time preemption must free so that a grower that still needs `need` can map it.  Normally the
+/// part of `need` the pool's free budget does not cover.  When the budget covers all of it, ensure_owner failed on
+/// an allocation (pinned RAM or VRAM ran out), not on the budget: a victim then helps only if it gives back at
+/// least the whole of `need`, so that is the shortfall, and `alloc_failed` says so.
+struct KvPoolShortfall {
+    int64_t slabs = 0;
+    int64_t vmm_chunks = 0;
+    bool alloc_failed = false;
+};
+inline KvPoolShortfall kv_pool_preempt_shortfall(const KvPoolStats& st, const KvPoolNeed& need) {
+    const int64_t free_slabs = std::max<int64_t>(0, st.budget_slabs - st.used_slabs);
+    const int64_t free_vmm = std::max<int64_t>(0, st.budget_vmm_chunks - st.used_vmm_chunks);
+    KvPoolShortfall s;
+    s.slabs = std::max<int64_t>(0, need.extra_slabs - free_slabs);
+    s.vmm_chunks = std::max<int64_t>(0, need.extra_vmm_chunks - free_vmm);
+    if (s.slabs == 0 && s.vmm_chunks == 0) {
+        s.alloc_failed = true;
+        s.slabs = need.extra_slabs;
+        s.vmm_chunks = need.extra_vmm_chunks;
+    }
+    return s;
+}
+
 /// Pure victim selector for --kv-pool decode-time preemption.
 /// Selects among active batch slots (including the grower itself) using:
 /// - `lifo`: newest-first (`admit_seq` desc, tie-break highest `slot`).

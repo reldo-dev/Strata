@@ -18806,10 +18806,10 @@ int main(int argc, char** argv) {
                     while (!kvpool_ensure_with_reclaim(b + 1, need_pos, b, /*can_reclaim_solo=*/!in_prompt_read, perr, /*gdn_zero=*/false)) {
                         const auto cur_st = kv_pool_mgr.stats();
                         const auto cur_need = kv_pool_mgr.compute_need(b + 1, need_pos);
-                        const int64_t free_slabs = std::max<int64_t>(0, cur_st.budget_slabs - cur_st.used_slabs);
-                        const int64_t free_vmm = std::max<int64_t>(0, cur_st.budget_vmm_chunks - cur_st.used_vmm_chunks);
-                        const int64_t short_slabs = std::max<int64_t>(0, cur_need.extra_slabs - free_slabs);
-                        const int64_t short_vmm = std::max<int64_t>(0, cur_need.extra_vmm_chunks - free_vmm);
+                        // (an allocation failure inside the budget reports the whole need, so the victim frees enough)
+                        const auto shortfall = strata::core::kv_pool_preempt_shortfall(cur_st, cur_need);
+                        const int64_t short_slabs = shortfall.slabs;
+                        const int64_t short_vmm = shortfall.vmm_chunks;
                         std::vector<strata::core::KvPoolPreemptCandidate> cands;
                         cands.reserve(bs.size());
                         for (int u = 0; u < (int) bs.size(); ++u) {
@@ -18838,7 +18838,7 @@ int main(int argc, char** argv) {
                         const bool alone_exceeds = (n_active == 1) &&
                             ((cands[0].slabs + solo_slabs + cur_need.extra_slabs > cur_st.budget_slabs) ||
                              (cands[0].vmm_chunks + solo_vmm + cur_need.extra_vmm_chunks > cur_st.budget_vmm_chunks) ||
-                             (short_slabs == 0 && short_vmm == 0));
+                             shortfall.alloc_failed);
                         if (n_active <= 1 && (!in_prompt_read || alone_exceeds)) {
                             // Only slot b is active and all idle owners have been reclaimed: slot b alone
                             // exceeds the pool budget. Fail ONLY slot b cleanly without exiting the engine.
@@ -20723,6 +20723,18 @@ int main(int argc, char** argv) {
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
                         continue;
+                    }
+                    // --kv-pool: map the file's cells for owner 0 now, while a refusal still leaves the live session as
+                    // it was (a failed ensure_owner rolls back).  Inside the restore below the same failure (a file
+                    // longer than --kv-pool-tokens, or pinned RAM that ran out) came after device writes and ended the
+                    // engine with FATAL.
+                    if (kv_pool_mgr.initialized()) {
+                        std::string perr;
+                        if (!kvpool_ensure_with_reclaim(0, std::max<int64_t>((int64_t) image.live.ids.size(), 1), -1,
+                                                        /*can_reclaim_solo=*/false, perr)) {
+                            refuse(perr, strata::core::SessionError::memory);
+                            continue;
+                        }
                     }
                     conversations.take_reuse();   // retained K/V described the outgoing session
                     live_ok = false;
