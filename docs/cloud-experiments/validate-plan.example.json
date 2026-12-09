@@ -29,6 +29,6 @@
   {"name": "A5", "build": "kvlazy", "expert_budget": "from:A1", "env": {"STRATA_KV_HOST_LAZY": "1"},
    "require_log": ["lazy host K/V pinned to"]},
   {"name": "A6", "build": "kvpool", "server": "${BUNDLE}/src/kvpool/terminal/serve/server.py",
-   "env": {"STRATA_KV_POOL": "1", "STRATA_KV_POOL_TOKENS": "131072"}, "require_log": ["strata kv-pool: ON"]}
+   "env": {"STRATA_KV_POOL": "1", "STRATA_KV_POOL_TOKENS": "131072", "STRATA_KV_POOL_VRAM_MIB": "228"}, "require_log": ["strata kv-pool: ON"]}
  ]
 }

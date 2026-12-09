@@ -476,7 +476,7 @@ its own): `b22f6e04e`, `b7a2c9e1d` and the lazy-K/V part of `93dfe2cd6`, cherry-
   preset and `STRATA_BATCH_SIDE_MIXER=1`; on Linux that preset is already the default.
 - In this configuration: total pinned host K/V is at most the budget, 0.50 GiB by default (one 64K context for all owners)
   instead of 1.49 GiB. That default is tight for the workload: a 42K and a 19K conversation take 31 of 32 slabs, so the next
-  slab preempts a slot. `--kv-pool-tokens 131072` (1.0 GiB) leaves room. Slot sessions drop from 0.29 GiB of VRAM each to
+  slab preempts a slot. `--kv-pool-tokens 131072` (1.0 GiB) leaves room for the host K/V, but only with `STRATA_KV_POOL_VRAM_MIB=228`: from 131072 tokens on the VMM budget is sized for 262K and 4 slots and drops from 114 to 97 chunks with `--batch 2` (revision 5 review, below). Slot sessions drop from 0.29 GiB of VRAM each to
   about 1 MiB, and 228 MiB goes to the VMM budget: about +0.5 GiB for the expert cache (estimate). The three owners share one
   16K resident window.
 - Parking works. The earlier note's "direct K/V copy is not supported on pooled states" cannot be reached on one GPU. Prompt
@@ -487,6 +487,30 @@ its own): `b22f6e04e`, `b7a2c9e1d` and the lazy-K/V part of `93dfe2cd6`, cherry-
 - Verdict: **partly replaces problems 5 and 6** at once. The zero-copy move between the main session and a slot is the copy
   that paused a running job for about 2 s in the report's S3. Its cost is its size, its preemption and drop rules, and the
   bundled speed changes.
+
+**#8908, adversarial review (revision 5).** Its memory ownership, slab exhaustion, preemption, cancellation, state restoration
+and allocation failures were tested on a CPU against the pull request's own code (cloud results, E15; branches
+`exp/kv-pool-tests` and `exp/kv-pool-server-tests`, tests only). What holds: every one of 428 injected allocation and mapping
+failures rolls back completely; random sequences lose or mix no data; ASan and UBSan are clean; a preempted request resumes
+token for token; cancellation at any point frees everything; an overflow ends only its request. What does not, for this
+configuration:
+- **The VMM budget shrinks when the pool grows** (`kv_pool.cpp:171-178`, test, and read here). From 131,072 tokens on, the
+  pool sizes VMM for 262K contexts and 4 slots; with `--batch 2` that is 97 chunks instead of 114, and a 16K and a 19K
+  conversation no longer fit together. Arm A6 sets `STRATA_KV_POOL_VRAM_MIB=228` to get the 114 back.
+- **A restart while a request waits for the pool desynchronises the server** (`server.py:2665-2670`, test, and read here).
+  The pool-wait path takes the control lines again without noting the new engine, which the four other re-takes do. One slot
+  stays busy until the server restarts and every later request reads the previous one's lines.
+- **A restore into a full pool stops the engine** (`conversation_snapshot.cpp:757`, static): SAVE/RESTORE does not reclaim idle
+  slots the way admission does.
+- **Pinned-RAM failure preempts the wrong slots** (`generate.cpp:18806-18842`, policy by test, loop static): the shortfall is
+  reported as 0, so the policy evicts the cheapest slot, again and again, until the growing one is alone and fails.
+- **Waiting for the pool has no deadline and no priority** (`server.py`, tests): the queue timeout no longer applies, and a
+  preempted 42K request can be passed by later arrivals. `STRATA_KVPOOL_MAX_PREEMPTS` is not a hard bound (test).
+- Lower: a released owner's device table still points at freed memory (harmless today, static: every kernel path found
+  re-uploads it first); "kvpool full" on the solo path is a 400; the budget rounds up to whole slabs; an unmap failure leaks.
+
+None of this changes the verdict above: the design fits problems 5 and 6. It does say the pull request is not ready to be the
+default for this computer. Arm A6 measures it as it is; if A6 wins, the first two findings come before anything else.
 
 **#9041 `STRATA_BATCH_ITL_TARGET_MS` (`exp/batch-itl-target`, the pull request unchanged).**
 - What it does: while a slot decodes, each piece of a long prompt read, and the loan of cache slots for it, is capped to

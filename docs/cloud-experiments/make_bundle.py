@@ -187,7 +187,7 @@ def main() -> int:
         parent = os.path.dirname(os.path.abspath(a.out))
         eng = os.path.join(a.pack, f"strata-validation-{tag}-engines.tar.xz")
         xz = dict(os.environ, XZ_OPT="-9 -T0")
-        # sorted names, fixed owner and time: the same bundle gives the same archive
+        # sorted names, fixed owner and time, so two archives of one folder differ only where xz threads differ
         tar = ["tar", "--sort=name", "--owner=0", "--group=0", "--numeric-owner", "--mtime=2026-12-09 00:00Z", "-C", parent]
         subprocess.run(tar + ["--exclude", f"{top}/lib", "-cJf", eng, top], check=True, env=xz)
         names = []

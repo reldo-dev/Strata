@@ -31,6 +31,7 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E11 | CUDA compile for SM 8.9 without a GPU (revision 4) | `strata` of `3c18849` and of the stack, CUDA 12.9; the two wrapped lend tests | Both compile and link with no error and no new warning; both lend tests build against the real toolkit and pass on the CPU | Real run, compile only |
 | E12 | CUDA compile of the three upstream branches (revision 4) | `strata` of `exp/batch-itl-target`, `exp/kv-host-lazy`, `exp/kv-pool` | All three compile and link beside a fresh unmodified build, settings match, no new warning | Real run, compile only |
 | E13 | The orchestration against the mock engine (revision 5) | `validate_local.py`, `run_arm.py`, `mem_guard.py`, the server with `--engine mock` | A clean arm, a hung driver, a guard stop, a void arm, a server never ready and an escaped daemon each end with the expected exit code and nothing left running. A guard stop used to leave the server and engine running; fixed. | Real run, CPU, mock engine |
+| E15 | #8908 under failure injection, random sequences and sanitizers (revision 5) | `KvPoolManager` with a fake CUDA driver; the branch's `server.py` with a fake engine | 428 injected failures all roll back; ASan and UBSan clean; 10 server findings shown by tests. A larger pool gives a smaller VMM budget; a restart during a pool wait desynchronises the server. | Real run, CPU |
 | E10 | An unmodified and an experimental build from one commit (revision 3) | `build_pair.py` on `3c18849` and `exp/stack-3c18849` | Same settings, both build; the conversation cache test passes 14,408 checks unmodified and 14,422 with the patches | Real run, CPU |
 
 ## E0. The CPU test preset
@@ -491,6 +492,55 @@ engine running with their memory. With the old `mem_guard.py`, a child in its ow
 --selftest` has the case (a grandchild in its own session that ignores SIGTERM).
 
 Real run, CPU, mock engine. It shows the plumbing works; it measures nothing.
+
+## E15. #8908 (`--kv-pool`) under failure injection, random sequences and sanitizers (revision 5)
+
+What it checks: the pull request's own code, unchanged, on a CPU. The engine side is the real `KvPoolManager`
+(`engine/src/core/kv_pool.cpp`, `vmm.cpp`). The server side is the real `terminal/serve/server.py` of the branch. Nothing new
+simulates the engine: the engine test reuses the `-Wl,--wrap` seam of the lend tests, and the server test reuses the fake-engine
+pattern of `terminal/serve/test_parallel.py`. Both test branches add tests only; the pull request's code is not changed.
+
+**Engine side** (branch `exp/kv-pool-tests`, `engine/tests/core/kv_pool_manager_test.cpp`, registered in the CUDA test build
+like the lend tests):
+- A fake CUDA runtime and driver (pinned memory, VMM reserve, create, map, unmap, release) that flags any contract violation:
+  a double release, a double map, an unmap of something not mapped, a release while mapped. Device addresses are
+  non-canonical, so a host read of one crashes.
+- Failure injection at every call: 428 failure points (20 in init, 372 in `ensure_owner`, 36 in `transfer_owner`). Rollback
+  was complete at every one: counters, pinned blocks, handles and mappings back to the state before the call.
+- Random sequences: 150 seeds of 300 steps (admit, grow, transfer, release, copy, with random failures), with a tag per slab
+  that detects lost or mixed data. A mutation check: six deliberate bugs, each caught.
+- Results: PASS with plain g++ -O2 (38 s), PASS under ASan and UBSan with no report (1 min 25 s); in the CUDA 12.9 build,
+  `ctest -R kv_pool` 7 of 7 (one test, and six known-failure entries that turn red when their defect is fixed). TSan was not
+  run: the paths under test use no threads.
+- Reused unchanged: `conversation_validation_test` (972 checks) and its transfer variant (2,111 checks) pass on the branch's
+  build, the same counts as the unmodified build.
+
+**Server side** (branch `exp/kv-pool-server-tests`, `terminal/serve/test_kv_pool_serve.py` and `fake_kvpool_engine.py`):
+- A fake engine that speaks the serve protocol and the pool's lines ("kvpool full", "budget exceeded", preemption, overflow),
+  logs every protocol violation, and gives each prompt a reply that any continuation can be checked against token by token.
+- 39 tests: 29 pass, 10 are `expectedFailure` and each shows one finding (each was also run without its mark, to check it
+  fails for the reason it names). Every test dumps all stacks on a hang. The file takes 54 s; three repeats, no flake.
+- A randomized test: 24 seeds by default, 2 or 3 slots, small budgets, random arrivals, cancels, disconnects, preemptions
+  and refusals. Per seed: every request ends exactly once, its tokens are a prefix of its uninterrupted reply, nothing is
+  left busy or claimed, no protocol violation, no leaked thread. A long run of 400 seeds found one finding (a cancel that
+  meets the pool's refusal ends as an error); then 500 seeds passed in 327 s, with 370 preemptions, 1,515 refusals, 685
+  slot releases and 898 cancels. It does not restart the engine, so it cannot find the restart finding below.
+- The branch's existing batch tests (14 files): 186 passed, 7,030 subtests, 0 failed.
+
+What was found (the architecture review lists all, with their lines):
+
+| Finding | Where | Evidence | For the reference configuration |
+|---|---|---|---|
+| A larger `--kv-pool-tokens` gives a smaller VMM budget: 114 chunks at 65,536 tokens, 97 at 131,072, where a 16K and a 19K conversation no longer fit together | `kv_pool.cpp:171-178` | test, and read here | **High** for arm A6 as planned in revision 4; the plan now adds `STRATA_KV_POOL_VRAM_MIB=228` |
+| An engine restart while a request waits for the pool: the request reads the old engine's lines, a slot of the new engine stays busy for good, and every later request is one exchange out of step | `server.py:2665-2670` (the other re-takes at 2409, 2429, 2571, 2587 refresh the engine's queues; this one does not) | `expectedFailure` test, and read here | High when it happens; needs an engine death during a pool wait |
+| A restore into a pool full of idle slots stops the engine | `conversation_snapshot.cpp:757`, `generate.cpp:20731-20741` | static | Medium |
+| When pinned RAM cannot be allocated, the shortfall is reported as 0 and the policy preempts other slots for nothing | `generate.cpp:18806-18842`, `kv_pool.hpp:321` | test (policy), static (loop) | Medium, under RAM pressure |
+| A request waiting for the pool has no deadline, and a preempted one no priority over later arrivals | `server.py:2458, 2607`; `2776-2791` | `expectedFailure` tests | Medium |
+| `STRATA_KVPOOL_MAX_PREEMPTS` is not a hard bound | `kv_pool.hpp:315-317` | test | Low to medium |
+| The device slab table of a released or moved owner still points at freed or another owner's memory | `kv_pool.cpp:700-710, 828-848` | test | Low today: every kernel path found uploads the table first (static) |
+
+Real run, CPU. Nothing here ran on a GPU: the kernels that read the slab tables, real VMM on the RTX 4060, the speed of
+preemption and re-admission, and the engine's real line order are arm A6's.
 
 ## Patch 3: one-GPU lend reservation (revision 2)
 
