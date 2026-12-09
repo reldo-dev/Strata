@@ -2034,11 +2034,47 @@ class StrataEngine:
                 self.kvpool_release_epoch = getattr(self, "kvpool_release_epoch", 0) + 1
                 self.kvpool_cv.notify_all()
 
-    def _kvpool_wait_for_release(self, epoch0: int, born: int, cancel: threading.Event):
+    KVPOOL_ALONE_REFUSALS_MAX = 3    # kv-pool fix: "kvpool full" with nothing else running, in a row, before a 503
+    KVPOOL_ALONE_PAUSE_S = 0.25      # ... and the pause before each new try (it was an unpaced loop)
+
+    def _kvpool_epoch(self) -> int:
+        if not hasattr(self, "kvpool_cv"):
+            return 0
+        with self.kvpool_cv:
+            return getattr(self, "kvpool_release_epoch", 0)
+
+    def _kvpool_after_refusal(self, refusals: int, epoch0: int, born: int, cancel: threading.Event, err: Exception,
+                              queued: bool):
+        """kv-pool fix: after "kvpool full", wait for a release counted from the admission's send (a release between the
+        engine's check and this point is not missed), and bound the retries made while no other slot is busy: there
+        is nothing to wait for then, so a few paced tries and a 503 instead of resending the prompt without end.
+        queued: nothing generated yet, so the request is still in the queue and its queue deadline applies to the wait.
+        Returns the new count of such refusals in a row."""
+        with self.slot_cv:
+            others_busy = any(self.slot_busy)
+        if others_busy:
+            refusals = 0
+        else:
+            refusals += 1
+            if refusals > self.KVPOOL_ALONE_REFUSALS_MAX:
+                raise GpuBusy("the shared K/V pool stays full with nothing else running; try again in a moment",
+                              retry_after=5) from err
+            t_end = time.monotonic() + self.KVPOOL_ALONE_PAUSE_S
+            while time.monotonic() < t_end and not cancel.is_set():
+                time.sleep(0.05)
+                yield None
+        yield from self._kvpool_wait_for_release(epoch0, born, cancel, queued)
+        yield None
+        return refusals
+
+    def _kvpool_wait_for_release(self, epoch0: int, born: int, cancel: threading.Event, queued: bool = False):
         """Wait until another slot finishes/releases KV budget (or no other slots are busy),
         yielding None every 0.5 s so disconnects and deadlines are honoured."""
         while not cancel.is_set() and self.gen == born:
-            deadline = getattr(cancel, "_strata_queue_deadline", None)
+            # kv-pool fix: the queue deadline is cleared once the first admission is sent; a request the pool refused
+            # is queued again, so the deadline it was given still applies here
+            deadline = getattr(cancel, "_strata_queue_deadline", None) or \
+                (getattr(cancel, "_strata_pool_deadline", None) if queued else None)
             if deadline is not None and time.monotonic() >= deadline:
                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
             with self.slot_cv:
@@ -2056,7 +2092,7 @@ class StrataEngine:
             self._send_for(born, f"BFREE {slot}")
         except EngineDied:
             pass
-        if slot < len(self.slot_held):
+        if slot < len(self.slot_held) and self.gen == born:     # kv-pool fix: after a restart the table is the new engine's
             self.slot_held[slot] = []
         self._kvpool_notify()
 
@@ -2418,6 +2454,7 @@ class StrataEngine:
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused, preempt_count = 0, 0, 0, 0
+        pool_refusals, pool_epoch = 0, 0    # kv-pool fix: refusals in a row while nothing else runs; the epoch at the last send
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
@@ -2448,6 +2485,7 @@ class StrataEngine:
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
+                    pool_epoch = self._kvpool_epoch()
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
@@ -2455,6 +2493,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
+                        cancel._strata_pool_deadline = deadline     # kv-pool fix: still applies to a pool wait
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
                     if started is not None:
@@ -2477,15 +2516,38 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
-                    for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
-                                           want_lp=want_lp, lines_q=lines_q):
-                        while pending:
-                            t = pending.pop(0)
-                            out.append(t)
-                            yield t
-                        if x is None:                       # a heartbeat (False: a token, flushed above)
-                            give_way()
-                            yield None
+                    try:
+                        for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
+                                               want_lp=want_lp, lines_q=lines_q):
+                            while pending:
+                                t = pending.pop(0)
+                                out.append(t)
+                                yield t
+                            if x is None:                       # a heartbeat (False: a token, flushed above)
+                                give_way()
+                                yield None
+                    except ValueError as e:
+                        # kv-pool fix: "ERR GEN: kvpool full" (the solo admission refused, nothing read) waits for a
+                        # release and tries again from the top, as a refused slot admission does; it was a 400
+                        if not (self._ctl_erred and str(e).startswith("GEN:") and "kvpool full" in str(e)):
+                            raise
+                        self._ctl_erred = False
+                        phase = "none"
+                        if reserved is not None:
+                            with self.slot_cv:
+                                self.slot_busy[reserved] = False
+                                self.slot_claims.discard(reserved)
+                                self.slot_cv.notify_all()
+                            reserved = None
+                        if holding:
+                            self.ctl.release()
+                            holding = False
+                        if cancel.is_set():
+                            return
+                        pool_refusals = yield from self._kvpool_after_refusal(pool_refusals, pool_epoch, born, cancel, e, not out)
+                        if cancel.is_set():
+                            return
+                        continue
                     phase = "none"                          # its DONE is read
                     while pending:
                         t = pending.pop(0)
@@ -2602,8 +2664,10 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
+                    pool_epoch = self._kvpool_epoch()       # kv-pool fix: a release after this counts for a refusal of this BGEN
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
+                        cancel._strata_pool_deadline = deadline     # kv-pool fix: still applies to a pool wait
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
                     if started is not None:
@@ -2646,14 +2710,13 @@ class StrataEngine:
                             raise
                         # --kv-pool: shared KV/VMM budget temporarily full across active slots. Release the slot and
                         # control lock so active slots can finish/free memory, wait on slot_cv, and retry cleanly.
-                        if self._ctl_erred and "kvpool full" in str(e) and left >= 1 and not cancel.is_set():
+                        # (kv-pool fix: a refusal that meets a cancel ends the request as cancelled, not as an error)
+                        if self._ctl_erred and "kvpool full" in str(e) and (left >= 1 or cancel.is_set()):
                             btrace("kvpool full; queueing admission:", e)
                             self.slot_live[slot] = None
                             self.slot_held[slot] = []
                             phase = "none"
                             self._ctl_erred = False
-                            with self.kvpool_cv:
-                                epoch0 = getattr(self, "kvpool_release_epoch", 0)
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
@@ -2662,13 +2725,20 @@ class StrataEngine:
                             if holding:
                                 self.ctl.release()
                                 holding = False
-                            yield from self._kvpool_wait_for_release(epoch0, born, cancel)
-                            yield None
                             if cancel.is_set():
                                 return
-                            holding = yield from self._take_control(cancel, len(prompt))
-                            if not holding:
+                            pool_refusals = yield from self._kvpool_after_refusal(pool_refusals, pool_epoch, born, cancel, e, not out)
+                            if cancel.is_set():
                                 return
+                            ok = yield from self._take_control(cancel, len(prompt))
+                            if not ok:
+                                return
+                            # kv-pool fix (#4451): note the engine it now has the control lines of, and its queues.  The
+                            # old code kept `born` and the queues of the engine before a restart during the wait: its next
+                            # BGEN went to the new engine while it read the old one's lines, and the new engine's answer
+                            # was left for the next request to read as its own.
+                            holding, born = True, self.gen
+                            lines_q, sq = self.lines, self.slot_q
                             continue
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
@@ -3187,7 +3257,10 @@ class StrataEngine:
                     done = True
                     self._raise_if_fatal_gpu(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
-                    raise ValueError(line[4:].strip())
+                    msg = line[4:].strip()
+                    if msg.startswith("kvpool resident VRAM overflow"):   # kv-pool fix: a 503 here too, as with --batch
+                        raise EngineKvPoolOverflow(msg)
+                    raise ValueError(msg)
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a

@@ -7,7 +7,9 @@ that speaks the engine's protocol and keeps a shared token budget the way the po
 time limit (faulthandler dumps every thread's stack and ends the run), so a hang fails instead of blocking.
 
 A test that shows a finding of the review (kvpool-server-review.md) and fails today is marked expectedFailure with the
-finding's number; remove the mark when the server is fixed."""
+finding's number; remove the mark when the server is fixed.  On exp/kv-pool-fix the request-isolation, restart, cancel,
+deadline and exhaustion findings are fixed and their marks are gone; F5 (priority), F8 (cache speed) and F11 (counting)
+are not ownership bugs and stay marked.  The Isolation class holds the fix's own regression tests."""
 import faulthandler
 import json
 import os
@@ -376,7 +378,6 @@ class Admission(KvPoolCase):
         self.assertTrue(b.join(20))
         self.assert_clean_slots()
 
-    @unittest.expectedFailure
     def test_a_pool_that_stays_full_with_nothing_else_running_ends_the_request(self):
         """Finding F3: "kvpool full" while no other slot is busy: _kvpool_wait_for_release returns at once (no other slot
         busy), the request takes the control lines again and sends the same BGEN (its whole prompt) again, with no bound
@@ -394,7 +395,6 @@ class Admission(KvPoolCase):
         self.assertTrue(ended, f"the request never ended ({sent} admissions in 5 s)")
         self.assertEqual(a.outcome, "error")
 
-    @unittest.expectedFailure
     def test_a_release_before_the_epoch_is_read_is_not_missed(self):
         """Finding F2 (three slots): the engine checked the pool while B still held it, B's release reached the server
         before A's "kvpool full" did, and A reads the release epoch only after the ERR: B's release is not counted.  A
@@ -417,7 +417,6 @@ class Admission(KvPoolCase):
 
 
 class CancelAtTheRefusal(KvPoolCase):
-    @unittest.expectedFailure
     def test_a_cancel_that_meets_the_pool_refusal_ends_as_cancelled(self):
         """Finding F14 (seen in the randomized test, seed 33 of 400): the client cancels just as "ERR BGEN: kvpool full"
         is read.  The kvpool branch (2649) needs `not cancel.is_set()`, the #1994 branch after it too, so the refusal is
@@ -445,7 +444,6 @@ class CancelAtTheRefusal(KvPoolCase):
 
 
 class AdmissionAccounting(KvPoolCase):
-    @unittest.expectedFailure
     def test_the_queue_deadline_still_applies_while_waiting_for_the_pool(self):
         """Finding F4: the queue deadline (queue_timeout_s, cancel._strata_queue_deadline) is cleared once the first BGEN
         is sent and the request is reported as started ("reading"); a request then refused for the pool waits with no
@@ -702,7 +700,6 @@ class OverflowAndErrors(KvPoolCase):
         self.assertTrue(busy.join(20))
         self.assert_clean_slots()
 
-    @unittest.expectedFailure
     def test_a_solo_admission_refused_for_the_pool_waits_like_a_slot_one(self):
         """Finding F7: the engine answers a GEN (the solo path) with "ERR GEN: kvpool full" too.  generate_batched only
         catches it around a BGEN: on the solo path the ValueError ends the request, which the HTTP layer answers as a
@@ -776,7 +773,6 @@ class OverflowHttp(KvPoolCase):
         code, body = self.chat("fine again")
         self.assertEqual(code, 200, body)
 
-    @unittest.expectedFailure
     def test_overflow_without_batch_slots_is_a_503(self):
         """Finding F9: without --batch the request runs in StrataEngine.generate(), whose ERR branch raises a plain
         ValueError for every ERR line: the pool's overflow reaches the client as a 400 invalid request."""
@@ -788,7 +784,6 @@ class OverflowHttp(KvPoolCase):
 
 
 class Restart(KvPoolCase):
-    @unittest.expectedFailure
     def test_a_restart_while_a_request_waits_for_the_pool(self):
         """Finding F1: A waits for the pool (ERR kvpool full); the engine restarts.  _kvpool_wait_for_release returns,
         A takes the control lines of the NEW engine but keeps `born`, `lines_q` and `sq` of the old one: its BGEN goes
@@ -844,6 +839,142 @@ class Restart(KvPoolCase):
         self.assertTrue(c.join(20))
         self.assertEqual(c.tokens, fk.reply_of(13, 10))
         self.assert_clean_slots()
+
+
+class Isolation(KvPoolCase):
+    """exp/kv-pool-fix: request ownership across engine restarts, cancels and a full pool.  A request reads only its own
+    reply (a prefix of it; the whole of it when it completed), however the engine and the other requests behave; after
+    any of it the next requests are exact and the slots, claims, waiters and control lines are free."""
+
+    ALLOWED_ERRORS = (EngineDied, server.EngineClosing, server.GpuBusy, server.QueueWaitExpired)
+
+    def check_own(self, req, seed, length):
+        self.assertEqual(req.ends, 1, req.name)
+        self.assert_prefix_of_reply(req, seed, length)
+        if req.outcome == "completed":
+            self.assertEqual(req.tokens, fk.reply_of(seed, length), f"{req.name}: completed but not its whole reply")
+        elif req.outcome == "error":
+            self.assertIsInstance(req.exc, self.ALLOWED_ERRORS, f"{req.name}: {type(req.exc).__name__}: {req.exc}")
+
+    def recovers(self, seeds=(90, 91)):
+        """The next requests (two at once, so a slot admission runs) read exactly their own replies."""
+        e = self.engine
+        reqs = [Req(e, fk.structured(s, 12, 100 + 40 * i), 17, f"next{s}").start() for i, s in enumerate(seeds)]
+        for r in reqs:
+            self.assertTrue(r.join(20), f"{r.name} never ended")
+        for r, s in zip(reqs, seeds):
+            self.assertEqual((r.outcome, r.tokens), ("completed", fk.reply_of(s, 12)),
+                             f"{r.name} after the event: {r.exc!r}")
+        self.assert_clean_slots()
+        self.assertEqual(getattr(e, "stale_frames", 0), 0, "frames for a slot nobody held")
+
+    def test_a_restart_while_two_requests_wait_for_the_pool(self):
+        e = self.start(budget=1024, step=0.01)
+        b = self.running(11, 400, 600, name="B")
+        a1 = Req(e, fk.structured(12, 30, 600), 40, "A1").start()
+        a2 = Req(e, fk.structured(13, 30, 500), 40, "A2").start()
+        self.wait_event(lambda l: l.startswith("ERRFULL") and "seed=12" in l)
+        time.sleep(0.2)
+        e.restart()
+        for r, s, n in ((b, 11, 400), (a1, 12, 30), (a2, 13, 30)):
+            self.assertTrue(r.join(20), f"{r.name} never ended")
+            self.check_own(r, s, n)
+        self.recovers()
+        self.assertEqual(self.violations(), [])
+
+    def test_a_restart_during_a_slot_admissions_prompt_read(self):
+        e = self.start(budget=8192, step=0.01)
+        b = self.running(11, 300, 200, name="B")
+        a = Req(e, fk.structured(12, 30, 3000), 40, "A").start()     # 47 chunks of 64: about half a second of reading
+        self.wait_event(lambda l: l.startswith("BGEN") and "seed=12" in l, what="A's admission")
+        time.sleep(0.1)
+        e.restart()
+        for r, s, n in ((b, 11, 300), (a, 12, 30)):
+            self.assertTrue(r.join(20), f"{r.name} never ended")
+            self.check_own(r, s, n)
+        self.recovers()
+        self.assertEqual(self.violations(), [])
+
+    def test_a_restart_during_a_solo_leg(self):
+        e = self.start(budget=4096, step=0.01)
+        a = Req(e, fk.structured(12, 300, 200), 305, "A").start()
+        self.wait_for(lambda: len(a.tokens) >= 5, what="A decoding alone")
+        e.restart()
+        self.assertTrue(a.join(20))
+        self.check_own(a, 12, 300)
+        self.recovers()
+        self.assertEqual(self.violations(), [])
+
+    def test_a_cancel_while_waiting_then_a_restart(self):
+        e = self.start(budget=1024, step=0.01)
+        b = self.running(11, 400, 600, name="B")
+        a = Req(e, fk.structured(12, 30, 600), 40, "A").start()
+        self.wait_event(lambda l: l.startswith("ERRFULL") and "seed=12" in l)
+        a.cancel.set()
+        self.assertTrue(a.join(5))
+        self.assertEqual((a.outcome, a.tokens), ("cancelled", []))
+        e.restart()
+        self.assertTrue(b.join(20))
+        self.check_own(b, 11, 400)
+        self.recovers()
+
+    def test_a_pool_that_stays_full_ends_with_a_503_and_the_next_requests_are_exact(self):
+        """Pool exhaustion is handled without ending the engine: the request that can not get room is refused (GpuBusy,
+        a 503 with Retry-After) after a few paced tries, and the engine serves the next requests."""
+        e = self.start(budget=4096)
+        proc0 = e.proc
+        a = Req(e, fk.structured(12, 30, 200, flags=fk.ALWAYS_FULL), 40, "A").start()
+        self.assertTrue(a.join(10))
+        self.assertEqual(a.outcome, "error")
+        self.assertIsInstance(a.exc, server.GpuBusy)
+        self.assertEqual(a.tokens, [])
+        self.assertIs(e.proc, proc0, "the engine was restarted")
+        self.assertTrue(e.alive())
+        self.recovers()
+
+    RESTART_SEEDS = int(os.environ.get("STRATA_KVPOOL_RESTART_SEEDS", "8"))
+
+    def one_restart(self, seed):
+        """Requests of every kind (slot, solo, pool-refused, preempted, cancelled) and a restart at a random moment."""
+        rng = random.Random(seed)
+        e = self.start(slots=rng.choice([2, 3]), budget=rng.choice([1024, 2048]), step=0.004,
+                       more=["--fake-seed", str(seed), "--fake-p-preempt", str(rng.choice([0.0, 0.02])),
+                             "--fake-p-full", str(rng.choice([0.0, 0.2]))])
+        reqs = []
+        for i in range(rng.randint(3, 6)):
+            rseed = 20 + seed * 10 + i
+            length, n = rng.randint(5, 60), rng.choice([100, 300, 600, 900])
+            flags = rng.choice([0, 0, 0, fk.PREEMPT_N, fk.SOLO_FULL])
+            r = Req(e, fk.structured(rseed, length, n, flags=flags, arg=1), length + 5, f"s{seed}r{i}")
+            r.seed, r.length = rseed, length
+            if rng.random() < 0.2:
+                r.cancel_after = rng.randint(1, 4)
+            reqs.append(r.start())
+            time.sleep(rng.uniform(0, 0.05))
+        time.sleep(rng.uniform(0, 0.3))
+        e.restart()
+        for r in reqs:
+            self.assertTrue(r.join(30), f"seed {seed}: {r.name} never ended")
+            self.check_own(r, r.seed, r.length)
+        self.recovers(seeds=(seed * 10 + 1000, seed * 10 + 1001))
+        self.assertEqual(self.violations(), [], f"seed {seed}")
+
+    def test_random_restarts(self):
+        for seed in range(self.RESTART_SEEDS):
+            with self.subTest(seed=seed):
+                try:
+                    self.one_restart(seed)
+                finally:
+                    if self.engine:
+                        self.engine.unload()
+                        self.engine = None
+                    if self.popen:
+                        self.popen.stop()
+                        self.popen = None
+                    self.assert_no_leaked_threads()
+                    if self.tmp:
+                        self.tmp.cleanup()
+                        self.tmp = None
 
 
 class Randomized(KvPoolCase):
