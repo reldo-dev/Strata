@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -297,6 +299,51 @@ inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
     return (size_t) mib << 20;
 }
 
+/// EXPERIMENTAL (STRATA_RECURRENT_ACCOUNT): the bytes of a chain of checkpoints - their running (recurrent) state,
+/// tails and token ids, as ConversationCheckpoint::bytes() counts them.
+inline size_t checkpoint_chain_bytes(const std::vector<ConversationCheckpoint>& chain) {
+    size_t n = 0;
+    for (const auto& c : chain) n += c.bytes();
+    return n;
+}
+
+/// EXPERIMENTAL: the recurrent part of a parked image - its live state and its checkpoint chain, with every split
+/// stage's - without the K/V.
+inline size_t recurrent_state_bytes(const SavedConversation& s) {
+    size_t n = s.live.bytes() + checkpoint_chain_bytes(s.checkpoints);
+    for (const auto& st : s.stage_images) n += recurrent_state_bytes(st);
+    return n;
+}
+
+/// EXPERIMENTAL (STRATA_RECURRENT_ACCOUNT): who holds checkpoint copies in RAM at one moment.  Only `images` and
+/// `pool_idle` count against --conversation-cache-mib; the main chain is bounded by --prompt-cache's count only, the
+/// slots' chains (#6533 copies every checkpoint that prefixes the slot's conversation) by nothing of their own, and the
+/// images the SSD writer has finished stay in RAM until the next request reclaims them.
+struct RecurrentStateAccount {
+    size_t main_chain = 0;        // the main session's `checks`
+    size_t slot_chains = 0;       // the sum of every batch slot's `checks`
+    size_t slot_chain_max = 0;    // the largest one slot holds
+    size_t slot_checkpoints = 0;  // how many checkpoints the slots hold in all
+    size_t images = 0;            // the parked images' recurrent part (recurrent_state_bytes)
+    size_t pool_idle = 0;         // the checkpoint pool's idle vectors
+    size_t writer_held = 0;       // images handed to the SSD writer and not yet reclaimed (their whole bytes)
+
+    size_t total() const { return main_chain + slot_chains + images + pool_idle + writer_held; }
+    /// what --conversation-cache-mib does not see
+    size_t outside_budget() const { return main_chain + slot_chains + writer_held; }
+    /// one log line, in MiB
+    std::string line() const {
+        auto mib = [](size_t b) { return (double) b / 1048576.0; };
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "recurrent state in RAM: %.1f MiB (main chain %.1f, slot chains %.1f in %zu checkpoints, largest %.1f, "
+                      "parked images %.1f, checkpoint pool %.1f, SSD writer held %.1f); outside --conversation-cache-mib %.1f",
+                      mib(total()), mib(main_chain), mib(slot_chains), slot_checkpoints, mib(slot_chain_max), mib(images),
+                      mib(pool_idle), mib(writer_held), mib(outside_budget()));
+        return std::string(buf);
+    }
+};
+
 class ConversationCache {
 public:
     struct Match {
@@ -328,6 +375,12 @@ public:
     /// What the cache holds in RAM: its images, the retained K/V and the pool's idle bytes
     size_t resident_bytes() const { return bytes() + pool_idle_bytes(); }
     size_t size() const { return entries_.size(); }
+    /// EXPERIMENTAL (STRATA_RECURRENT_ACCOUNT): the parked images' recurrent part, K/V left out
+    size_t recurrent_bytes() const {
+        size_t n = 0;
+        for (const auto& e : entries_) n += recurrent_state_bytes(e);
+        return n;
+    }
     size_t evictions() const { return evictions_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {
