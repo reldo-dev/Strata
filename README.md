@@ -11,7 +11,7 @@ settings, SM 8.9 (`89-real`), CUDA 12.9 and q4_lite, on Ubuntu 24.04.5 with g++ 
 | `itl` | `b2a2ce7` | `exp/batch-itl-target` (upstream #9041) |
 | `kvlazy` | `f6759b2` | `exp/kv-host-lazy` (upstream #8712) |
 | `kvpool` | `33063c7` | `exp/kv-pool`: upstream #8908 as it is. Its server can give one request's tokens to another; arm A6-orig only |
-| `kvpoolfix` | `864f933` | `exp/kv-pool-fix`: #8908 with the request-isolation and exhaustion fixes; arm A6 |
+| `kvpoolfix` | `529287e` | `exp/kv-pool-fix`: #8908 with the request-isolation and exhaustion fixes; arm A6. Its engine is the same file as at `864f933` (the later commits change only the server and its tests) |
 
 - `strata-validation-3c18849-engines.tar.xz`: the engines, the server of each build's commit, the tools and the plan file.
 - `runtime-lock.txt`: the 9 conda-forge packages of the CUDA runtime (libcudart, libcublas, libcublasLt 12.9), with MD5s.
