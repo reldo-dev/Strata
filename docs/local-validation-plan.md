@@ -150,8 +150,9 @@ The `.patch` files on the docs branch give the stack's tree without the branch (
 
 One `build_pair.py` run builds the unmodified engine once and every experimental one with the same arguments: the release build's
 (`tools/packaging/build_cuda_windows.py`, `configure_args`), with the shape and only this card's architecture. The cloud already
-compiled the unmodified tree and the stack with these arguments and CUDA 12.9 (cloud results, E11), so a compile error on the
-laptop would point at the local toolkit, not at the code.
+compiled the unmodified tree, the stack and the three upstream branches with these arguments and CUDA 12.9 (cloud results,
+E11 and E12), so a compile error on the laptop would point at the local toolkit, not at the code. About 5 minutes per
+engine on 4 cloud cores.
 
 ```sh
 $PY $TOOLS/build_pair.py --repo $REPO --out $PAIR --base 3c18849d1ec6a9d737c05a691b0f339f502da6e5 \

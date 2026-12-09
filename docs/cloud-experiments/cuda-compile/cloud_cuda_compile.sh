@@ -11,8 +11,8 @@
 #
 # What it proves: the sources compile and link for SM 8.9 with CUDA 12.9 and the host g++. Nothing about GPU behaviour,
 # correctness or speed: the programs are never run on a GPU. The binaries take libstdc++ from OUT/cuda through their RPATH;
-# do not ship them. Needs about 1.5 GB for the toolkit and about 1 GB per build folder. On 4 cores, one `strata` build
-# took about 45 minutes.
+# do not ship them. Needs about 1.5 GB for the toolkit and about 1 GB per build folder. On 4 idle cores, one `strata`
+# build took about 5 minutes (cloud results, E12).
 set -euo pipefail
 REPO=$(cd "$1" && pwd); OUT=$(mkdir -p "$2" && cd "$2" && pwd); BASE=$3; shift 3
 HERE=$(cd "$(dirname "$0")/.." && pwd)

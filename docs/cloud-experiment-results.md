@@ -29,7 +29,7 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E8 | Host syntax check of `generate.cpp` (revision 2) | `generate.cpp` at `3c18849` and with patches 1-4 | Passes with stub CUDA headers and the q4_lite defines. Not a compile. | Real run, CPU |
 | E9 | Patch application from the base commit (revision 2) | the commands in the validation plan, R1 | All four apply to `3c18849` in a fresh clone; `git am` and cherry-pick give the same tree | Real run, fresh clone |
 | E11 | CUDA compile for SM 8.9 without a GPU (revision 4) | `strata` of `3c18849` and of the stack, CUDA 12.9; the two wrapped lend tests | Both compile and link with no error and no new warning; both lend tests build against the real toolkit and pass on the CPU | Real run, compile only |
-| E12 | CUDA compile of the three upstream branches (revision 4) | `strata` of `exp/batch-itl-target`, `exp/kv-host-lazy`, `exp/kv-pool` | see the section | Real run, compile only |
+| E12 | CUDA compile of the three upstream branches (revision 4) | `strata` of `exp/batch-itl-target`, `exp/kv-host-lazy`, `exp/kv-pool` | All three compile and link beside a fresh unmodified build, settings match, no new warning | Real run, compile only |
 | E10 | An unmodified and an experimental build from one commit (revision 3) | `build_pair.py` on `3c18849` and `exp/stack-3c18849` | Same settings, both build; the conversation cache test passes 14,408 checks unmodified and 14,422 with the patches | Real run, CPU |
 
 ## E0. The CPU test preset
@@ -416,7 +416,8 @@ Setup, all in a scratch folder, nothing system-wide:
 
 Builds, with `build_pair.py` and the release build's arguments plus `-DSTRATA_GEOMETRY=q4_lite` and
 `-DCMAKE_CUDA_ARCHITECTURES=89-real`, host g++ 13.3, Ninja, 4 jobs:
-- `3c18849` (unmodified): 151 of 151 steps, 66 of them nvcc, 0 errors. About 45 minutes on 4 cores. The program is 60 MB
+- `3c18849` (unmodified): 151 of 151 steps, 66 of them nvcc, 0 errors. About 45 minutes while two other CPU builds shared the
+  4 cores; about 5 minutes on the same 4 cores when idle (E12). The program is 60 MB
   and `strata --geometry` prints `q4_lite`. It links `libcudart`, `libcublas` and `libcublasLt` and needs no `libcuda` to
   start, so the cloud can link it without a driver.
 - `exp/stack-3c18849` (the four patches): 151 of 151, 0 errors. **This is the first real compile of patch 3's and patch 4's
@@ -431,6 +432,28 @@ link time (`--wrap`), so nothing reaches a driver.
 
 What this does not show: anything about GPU behaviour, correctness or speed. No kernel ran. The programs take `libstdc++`
 from the toolkit folder through their RPATH and are not meant to be shipped or run.
+
+## E12. CUDA compile of the three upstream branches (revision 4)
+
+The same toolkit and arguments as E11, one `build_pair.py` run: the unmodified tree once and the three upstream branches, each
+alone (`--exp itl=exp/batch-itl-target --exp kvlazy=exp/kv-host-lazy --exp kvpool=exp/kv-pool`).
+
+| Build | Tree | Steps | Errors | Warnings beside the unmodified build | Program |
+|---|---|---|---|---|---|
+| unmodified `3c18849` | `0cee3826c` | 151 | 0 | (52 distinct, the reference) | 60.05 MB |
+| #9041 `exp/batch-itl-target` | `7b5d2efb8` | 151 | 0 | none new | 60.05 MB |
+| #8712 lazy K/V `exp/kv-host-lazy` | `5a8f8f706` | 151 | 0 | none new | 60.08 MB |
+| #8908 `exp/kv-pool` | `1bf6228d0` | 152 | 0 | none new | 60.27 MB |
+
+- `manifest.json`: settings match for all four (CUDA 12.9.86, `89-real`, the same flags); every worktree clean. Every program
+  prints `q4_lite` for `--geometry`.
+- Each full build took about 5 minutes on 4 idle cores (18:54-18:59, 18:59-19:04, 19:04-19:09, 19:09-19:14 UTC).
+- ccache 4.14 was tried as the compiler launcher, so that files the trees share would compile once. It found 0 hits in 561
+  cacheable calls, so every tree compiled in full; it is not used in the script. The 5-minute builds are the cores alone.
+- The unmodified program built here has a different SHA-256 from the one built in E11 (the build commands changed with the
+  launcher). Programs are only compared within one `build_pair.py` run.
+
+Compile only: no kernel ran, and the lazy K/V's Linux-only code compiled because this is Linux. Windows builds were not tried.
 
 ## Patch 3: one-GPU lend reservation (revision 2)
 
