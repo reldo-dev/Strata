@@ -607,24 +607,14 @@ public:
 #else
                            std::vector<size_t>* dropped_tokens = nullptr) {
 #endif
-        auto held = [&](const ConversationCheckpoint& c) {
-            if (c.ids == ids && c.imgs == images) return true;
-            for (const auto& k : checkpoints)
-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
-            return false;
-        };
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = nullptr;
-            for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
+            if (superseded_at(i, ids, images, checkpoints, cvec, loop_key)) {
 #else
-            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
+            if (superseded_at(i, ids, images, checkpoints, cvec)) {
 #endif
-                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 bytes_ -= e.bytes();
                 erase(i);
@@ -635,6 +625,38 @@ public:
         }
         superseded_ += dropped;
         return dropped;
+    }
+    /// Whether a park of `incoming` bytes (with `held` in flight) gets its room once drop_superseded(ids, images,
+    /// checkpoints, cvec) has run: make_room's own refusal rule, with the copies drop_superseded would drop counted as
+    /// gone.  Call it BEFORE drop_superseded: when it says no, the park is refused with the cache as it was (#5697), so
+    /// the conversation's older snapshot - the one its next turn resumes from - is not dropped for a park that does not
+    /// happen (a snapshot larger than the budget, a pinned shared prefix or the guarded donor in the way).  A refusal
+    /// because of the guarded donor sets guard_blocked(), as make_room does.  No allocation, nothing else changes.
+    bool room_after_superseded(size_t incoming, size_t held, const std::vector<int32_t>& ids,
+                               const std::vector<ConversationImageKey>& images,
+                               const std::vector<ConversationCheckpoint>& checkpoints, bool cvec
+#ifdef STRATA_WITH_LOOP
+                               , uint64_t loop_key = 0
+#endif
+                               ) {
+        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+        size_t kept = 0, kept_bytes = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const bool stays = entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_);
+#ifdef STRATA_WITH_LOOP
+            if (stays && !superseded_at(i, ids, images, checkpoints, cvec, loop_key)) {
+#else
+            if (stays && !superseded_at(i, ids, images, checkpoints, cvec)) {
+#endif
+                ++kept;
+                kept_bytes += entries_[i].bytes();
+            }
+        }
+        if (kept >= slots_ || kept_bytes > budget_ - held - incoming) {
+            if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) guard_blocked_ = true;
+            return false;
+        }
+        return true;
     }
     // A batch slot's chain holds one checkpoint (the one its admission copied in), while the main session's parked copy of the same
     // conversation keeps the whole chain - the root checkpoint at the end of an agent's system prompt and tools among them, the one its
@@ -707,8 +729,12 @@ public:
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
 #ifdef STRATA_WITH_LOOP
+        if (!room_after_superseded(n, held, image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key))
+            return false;   // refused before anything goes: the older copies of this conversation stay
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
 #else
+        if (!room_after_superseded(n, held, image.live.ids, image.live.imgs, image.checkpoints, image.cvec))
+            return false;   // refused before anything goes: the older copies of this conversation stay
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
 #endif
         if (!make_room(n, held)) return false;
@@ -755,6 +781,31 @@ private:
         if (pool_ == nullptr) return;
         const size_t total = bytes() + pool_->idle_bytes();
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
+    }
+    // drop_superseded's rule for entry i (see there): the same conversation a turn back, whose deepest checkpoint the
+    // outgoing chain holds, or whose live tokens the outgoing ones extend; never the guarded donor
+    bool superseded_at(size_t i, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                       const std::vector<ConversationCheckpoint>& checkpoints, bool cvec
+#ifdef STRATA_WITH_LOOP
+                       , uint64_t loop_key = 0
+#endif
+                       ) const {
+        auto held = [&](const ConversationCheckpoint& c) {
+            if (c.ids == ids && c.imgs == images) return true;
+            for (const auto& k : checkpoints)
+                if (k.ids == c.ids && k.imgs == c.imgs) return true;
+            return false;
+        };
+        const auto& e = entries_[i];
+        const ConversationCheckpoint* deepest = nullptr;
+        for (const auto& c : e.checkpoints)
+            if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+#ifdef STRATA_WITH_LOOP
+        return e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
+#else
+        return e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
+#endif
+               ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images));
     }
     // evict_oldest() without handing the memory back (make_room's loop)
     bool drop_oldest() {
