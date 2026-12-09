@@ -1,9 +1,12 @@
-# Local validation plan (revision 2, for the reference computer)
+# Local validation plan (revision 3, for the reference computer)
 
-Date: 2026-12-09. Source commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5`. Production engine 0.1.76.
+Date: 2026-12-09. Foundation: upstream `Niko1221/Strata` main at `3c18849d1ec6a9d737c05a691b0f339f502da6e5`, pinned.
 
-This plan replaces revision 1. It is built around the measurements you reported from the reference computer, and it uses only
-the benchmark tools already in the repository. Every run says what it answers, what to record and how to decide.
+Revision 3 changes the method. Production 0.1.76 is no longer what the patches are checked against. It is the historical
+reference for the numbers below. Every performance comparison is now between two engines built here from the same commit with
+the same compiler, the same CMake settings, the same model and the same workloads: an **unmodified** build of the foundation
+and an **experimental** build of the foundation plus the patches. Nothing is backported to 0.1.76. The installed app and its
+engine are not touched.
 
 ## The reference computer and what it measured
 
@@ -12,10 +15,10 @@ the benchmark tools already in the repository. Every run says what it answers, w
 | GPU | RTX 4060 Laptop, Ada (SM 8.9), 8 GB VRAM |
 | CPU and RAM | i9-13950HX, 32 GB DDR5 |
 | Model | Native GGUF Qwen4-35B-A3B, GSQ-RCO IQ3_XXS |
-| Engine | Production 0.1.76: program `strata`, built with `-DSTRATA_GEOMETRY=q4_lite` (`terminal/strata_control/qwen4_family.py:29-34`) |
+| Engine of the measurements | Production 0.1.76: program `strata`, built with `-DSTRATA_GEOMETRY=q4_lite` (`terminal/strata_control/qwen4_family.py:29-34`) |
 | Settings | Two 64K slots with K8V4 K/V, 768 MiB conversation cache, 16 GiB spill budget, 7 GiB resident headroom |
 
-Your measurements:
+Your measurements (historical reference, production 0.1.76):
 1. The automatic prefill chose 5,888 tokens per chunk and produced 85 GB of logical expert-file reads.
 2. `--prefill 2048` brought those reads down to 5.6-6.8 GB.
 3. `--prefill 1024` removed them, apart from start-up.
@@ -23,40 +26,36 @@ Your measurements:
 5. A full-stack test was stopped while parking a 658 MB snapshot, when available RAM fell to 2.93 GB.
 
 Not a priority now: the 2048 MiB cache-budget cliff (P100 sizes), 256K contexts, four slots at once, and an 8192 MiB RAM
-conversation cache. Revision 1's G3 is dropped. Its G1 (routing trace) and G4 (admission order) move to "later" (R5).
+conversation cache.
 
-## Production 0.1.76 against the source used here
+## The foundation
 
-Production 0.1.76 was cut at about `aa611eaf7` (2026-12-07 16:02, "Revert #7919 for 0.1.76"), which is an ancestor of
-`3c18849`. Git does not record the exact build commit. The engine package does: its `BUILD.json`, next to `strata.exe`, holds
-the first 12 characters of the commit (`tools/packaging/build_cuda_windows.py`, the `BUILD.json` write; `strata doctor` reads
-it). Please read it first:
+Checked on 2026-12-09 with `git ls-remote https://github.com/Niko1221/Strata`:
+- Upstream `main` is `3c18849d1ec6a9d737c05a691b0f339f502da6e5` (2026-12-08). The fork's `main` is the same commit.
+- The other upstream branches (`ci/intel-0178`, `ci/intel-runner`, `hy4-flash-hpc`, `rel-02261e`) are either behind `main` or
+  change only CI workflows. None changes the engine or the server.
+- The four experimental branches were made on `3c18849`, so they need no rebase. They are stacked, unchanged, on
+  `exp/stack-3c18849`.
+- Open upstream pull requests that touch the same code are reviewed in the architecture review ("Upstream pull requests after
+  the foundation"). None is in `main`, so none is part of the foundation. The ones worth measuring are listed under R5.
 
-```sh
-git diff --stat <commit from BUILD.json> 3c18849d1ec6a9d737c05a691b0f339f502da6e5 -- \
-    engine/src/core/expert_source.cpp engine/include/strata/core/expert_source.hpp \
-    engine/include/strata/core/conversation_cache.hpp engine/include/strata/program/prefill_plan.hpp \
-    engine/include/strata/program/conv_cache.hpp engine/src/core/conversation_snapshot.cpp \
-    engine/src/program/generate.cpp terminal/serve/server.py
-```
+What 0.1.76 has that the foundation does not, and the other way round, matters only for reading the old numbers. 0.1.76 was cut
+at about `aa611eaf7` (2026-12-07). From there to `3c18849` the lend region, the RAM budget, the prompt planner and the
+conversation cache did not change (`expert_source.cpp`, `expert_source.hpp`, `conversation_cache.hpp`, `prefill_plan.hpp`,
+`conv_cache.hpp`, `conversation_snapshot.cpp`). `generate.cpp` gained one change, `0ea01660b`: a speculative verify window that
+runs out of VRAM is retried narrower (MTP and DFlash2). So the unmodified build should reproduce the 85 GB. R3's `base` arm
+checks that once. If it does not, record it: then the old numbers no longer describe the code under test, and the new `base`
+numbers replace them.
 
-From `aa611eaf7` to `3c18849` (144 commits), checked here:
-- `expert_source.cpp`, `expert_source.hpp`, `conversation_cache.hpp`, `prefill_plan.hpp`, `conv_cache.hpp` and
-  `conversation_snapshot.cpp`: **no change**. The lend region, the RAM budget, the prompt planner and the conversation cache are
-  the same code.
-- `generate.cpp`: one change, `0ea01660b`. When a speculative verify window runs out of VRAM, the source retries it with a
-  narrower window (MTP and DFlash2) instead of failing the request. On an 8 GB card that can happen, so watch for "not enough
-  VRAM left for a … verify window" in the test logs. Production does not have it.
-- `server.py`: one rule for Intel SYCL integrated GPUs only.
-- #7919 (a root-checkpoint split) was reverted for 0.1.76 and is **not** back in `3c18849`. The checkpoint code is the same.
-- The other engine changes in the range are SYCL, q4lite and Inkling-SYCL files, which the `strata` CUDA program does not build.
-
-If `BUILD.json` names a commit after `3c18849`, re-run the diff above and tell whoever reads the results.
+The foundation moves only on purpose. To move it, run `git ls-remote https://github.com/Niko1221/Strata refs/heads/main`,
+rebase the per-patch branches onto the new commit, rebuild **both** engines from it (R1), and repeat the runs whose decision
+depends on the changed files. Never compare an experimental build against an unmodified build of a different commit.
 
 ## Rules for every run
 
 **Preserve production.**
-- Build the test engine in a separate checkout (below). Do not replace the installed `strata.exe` or write into the app's folders.
+- Build both test engines in their own worktrees and build folders (R1). Do not replace the installed `strata.exe`, and do not
+  write into the app's folders.
 - Run every test from a test copy of the config, never from `$CFG` itself. `docs/cloud-experiments/safe_test_config.py` makes
   it and prints each change. The server would otherwise have every test engine write its learned expert profile over
   production's when it quits (`expert_profile_save`, `terminal/serve/server_parts/engines.py:903-915`). A test would also
@@ -64,6 +63,15 @@ If `BUILD.json` names a commit after `3c18849`, re-run the diff above and tell w
 - The benchmark tools use port 8090 and write their own config copies to the temp folder (`ab_engine.py`, `ab_<arm>.json`).
 - One 8 GB GPU cannot hold two servers. Note what `strata launch --status` prints, stop production with `strata launch --stop`,
   and start it again the same way when you finish.
+
+**Compare like with like.**
+- Both engines come from one `build_pair.py` run (R1). It refuses to finish if the two builds differ in compiler, compiler
+  version, build type, CUDA architectures, flags, generator or geometry, or if a worktree has local changes. Keep its
+  `manifest.json` with the results: it names both commits, the patches between them and the SHA-256 of both programs.
+- Every arm of one comparison uses the same test config, the same model files and the same prompts. An arm changes exactly one
+  thing: the program, or one setting, or one variable.
+- Settings that need no code (`--prefill`, `--prompt-cache`, `STRATA_PF_SMALL`, `STRATA_SLOT_CKPT_MOVE`) are measured on the
+  unmodified engine. Then a setting's effect is never mixed with a patch's.
 
 **Stay inside the memory you have.**
 - Wrap each run in `docs/cloud-experiments/mem_guard.py --abort-gib 3.0`. It samples available RAM every 0.5 s, writes a CSV,
@@ -90,18 +98,21 @@ Placeholders:
 | Placeholder | What to put there |
 |---|---|
 | `$CFG` | Production's run config, `launch/<name>.json` in Strata's state folder ([TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md)) |
-| `$EXP` | The checkout for the test engine (R1), for example `~/strata-exp` |
-| `$ENGINE` | The test engine: `$EXP/engine/build/exp/strata.exe` on Windows, `.../strata` on Linux |
+| `$REPO` | A clone of the authorized fork, for example `~/strata-src` |
+| `$PAIR` | The folder `build_pair.py` writes to, for example `~/strata-pair` |
+| `$BASE` | The unmodified engine: `$PAIR/build-base/strata.exe` on Windows, `.../strata` on Linux |
+| `$EXPE` | The experimental engine: `$PAIR/build-exp/strata.exe` |
 | `$PY` | A Python with `terminal/requirements.txt` installed |
 | `$OUT` | A folder for results, outside the app's folders |
-| `$TOOLS` | `$EXP/docs/cloud-experiments` |
+| `$TOOLS` | The plan's own scripts, taken from the docs branch in R1: `~/strata-tools/docs/cloud-experiments` |
 
 Commands are written for a POSIX shell (Git Bash on Windows works). On Windows the temp folder is `%TEMP%`, not `/tmp`.
 
 ## R0. Read the logs you already have (no model load, about 15 minutes)
 
 The engine already prints the lines that answer most of the first questions. Run the log reader on the engine logs of the
-auto, 2048 and 1024 runs you measured:
+auto, 2048 and 1024 runs you measured. They come from 0.1.76, but the code that prints and decides these lines is the same at the
+foundation (above). Take `$TOOLS` from the docs branch first (the `git fetch` and `git archive` lines at the top of R1).
 
 ```sh
 $PY $TOOLS/tier_reads.py <log of the auto run> <log of the 2048 run> <log of the 1024 run> > $OUT/r0.txt
@@ -134,35 +145,26 @@ Decide from R0:
 - **The small-card line is in the auto run only:** auto and 2048 used different prompt paths, so R3 needs the
   `STRATA_PF_SMALL=0` arm to separate path from chunk size.
 
-## R1. Build the test engine and run the CPU checks (no GPU run; about 30-60 minutes, mostly compiling)
+## R1. Build both engines and run the CPU checks (no GPU run; about 1-2 hours, mostly compiling)
 
-The four experimental patches are on the authorized fork (`reldo-dev/Strata`). The `.patch` files are on the docs branch, not
-on `3c18849`, so take them from there before switching to the base. This sequence was tested in a fresh clone (see
-[cloud experiment results](cloud-experiment-results.md#e9-patch-application-from-the-base-commit-revision-2)):
-
-```sh
-git clone https://github.com/reldo-dev/Strata $EXP        # or reuse a clone: git -C <clone> worktree add $EXP
-cd $EXP
-git fetch origin claude/local-inference-runtime-0euzj5
-mkdir -p ../strata-exp-files
-git archive FETCH_HEAD docs/experimental-patches docs/cloud-experiments | tar -x -C ../strata-exp-files
-git switch -c exp/validate 3c18849d1ec6a9d737c05a691b0f339f502da6e5
-git am --keep-non-patch ../strata-exp-files/docs/experimental-patches/000*.patch
-git log --oneline -5        # four "[Engine] …" commits on top of 3c18849d1
-git rev-parse HEAD^{tree}   # a167601ae9aed82711a1b9e41bac7be37adc3c1a, the tree tested in the cloud
-TOOLS=$(cd ../strata-exp-files/docs/cloud-experiments && pwd)
-```
-
-In PowerShell, expand the file list yourself: `git am --keep-non-patch (Get-ChildItem ..\strata-exp-files\docs\experimental-patches\000*.patch)`.
-
-The same four commits, as branches, if you prefer cherry-picking:
+The patches are on the authorized fork (`reldo-dev/Strata`): one branch per patch for review, and `exp/stack-3c18849` with all
+of them on the foundation. The plan's scripts are on the docs branch.
 
 ```sh
-git fetch origin exp/park-refusal-keeps-superseded exp/cpu-check-registers-host-policy-tests \
-    exp/single-gpu-lend-reserve exp/recurrent-state-accounting
-git switch -c exp/validate 3c18849d1ec6a9d737c05a691b0f339f502da6e5
-git cherry-pick 516000a8f 10aa9ce0c 1694563e0 d2b2cb2f2
+git clone https://github.com/reldo-dev/Strata $REPO            # or reuse a clone
+cd $REPO
+git fetch origin main claude/local-inference-runtime-0euzj5 exp/stack-3c18849   # updates origin/<name> for each
+mkdir -p ~/strata-tools
+git archive origin/claude/local-inference-runtime-0euzj5 docs/cloud-experiments docs/experimental-patches | tar -x -C ~/strata-tools
+TOOLS=~/strata-tools/docs/cloud-experiments
+git log --oneline 3c18849d1ec6a9d737c05a691b0f339f502da6e5..origin/exp/stack-3c18849   # the four "[Engine] …" commits
+git rev-parse origin/exp/stack-3c18849^{tree}   # a167601ae9aed82711a1b9e41bac7be37adc3c1a, the tree tested in the cloud
 ```
+
+If the stack branch is missing, the `.patch` files give the same tree (tested in a fresh clone, cloud results, E9). Then pass
+`--exp exp/stack-3c18849` to `build_pair.py` below:
+`git switch -c exp/stack-3c18849 3c18849d1ec6a9d737c05a691b0f339f502da6e5 && git am --keep-non-patch ~/strata-tools/docs/experimental-patches/000*.patch`.
+In PowerShell, expand the list yourself: `git am --keep-non-patch (Get-ChildItem ~\strata-tools\docs\experimental-patches\000*.patch)`.
 
 | Patch | Branch | What it does | Default path | Checked here |
 |---|---|---|---|---|
@@ -172,97 +174,129 @@ git cherry-pick 516000a8f 10aa9ce0c 1694563e0 d2b2cb2f2
 | 4 | `exp/recurrent-state-accounting` | `STRATA_RECURRENT_ACCOUNT=1`: who holds checkpoint copies | unchanged when unset | CPU tests; `generate.cpp` hunk **uncompiled by nvcc** |
 
 "Uncompiled by nvcc": those hunks passed a host-only `g++ -fsyntax-only` with stub CUDA headers and the q4_lite defines, and
-nothing more. The real build below is their first compile.
+nothing more. The experimental build below is their first compile.
 
-CPU checks, then the build:
+**The two engines.** `build_pair.py` makes two worktrees, `$PAIR/src-base` at the foundation and `$PAIR/src-exp` at the stack,
+configures both with the one argument list you give it, builds the `strata` target in each, and writes `$PAIR/manifest.json`.
+The arguments are the release build's (`tools/packaging/build_cuda_windows.py`, `configure_args`), with the shape and only this
+card's architecture. Run it from a shell where the compilers are on the PATH (on Windows, the "x64 Native Tools" prompt of
+Visual Studio 2022, as the release build does):
 
 ```sh
-cd $EXP/engine
+$PY $TOOLS/build_pair.py --repo $REPO --out $PAIR \
+    --base 3c18849d1ec6a9d737c05a691b0f339f502da6e5 --exp origin/exp/stack-3c18849 --target strata \
+    --cmake-arg=-GNinja --cmake-arg=-DCMAKE_BUILD_TYPE=Release --cmake-arg=-DSTRATA_ENABLE_CUDA=ON \
+    --cmake-arg=-DSTRATA_BUILD_TESTS=OFF --cmake-arg=-DSTRATA_NATIVE_EXPERTS=ON --cmake-arg=-DSTRATA_PORTABLE=ON \
+    --cmake-arg=-DSTRATA_GEOMETRY=q4_lite --cmake-arg=-DCMAKE_CUDA_ARCHITECTURES=89-real
+$BASE --geometry && $EXPE --geometry      # both must name q4_lite
+```
+
+It exits 2, and says why, if the two builds do not match or a worktree has local changes. Re-running it reuses the worktrees and
+build folders, so a later foundation or a changed patch costs one incremental build each. The script was checked in the cloud
+with the CPU test target: both trees built with the same settings, and the unmodified and experimental conversation cache tests
+passed 14,408 and 14,422 checks (cloud results, E10).
+
+`-DSTRATA_BUILD_HY4_FLASH=ON`, which the release adds, builds another program and is left out. The release's other
+architectures are left out because they change only which cards the program runs on. Both builds get the same list, so they
+stay comparable.
+
+**CPU checks** on the experimental tree:
+
+```sh
+cd $PAIR/src-exp/engine
 cmake --preset cpu-check && cmake --build --preset cpu-check && ctest --preset cpu-check
-cd $EXP && python tools/check            # the whole check, as AGENTS.md asks before a merge
-cd $EXP/engine
-cmake -S . -B build/exp -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=q4_lite \
-      -DSTRATA_NATIVE_EXPERTS=ON -DCMAKE_CUDA_ARCHITECTURES=89
-cmake --build build/exp --target strata
-build/exp/strata --geometry               # must name q4_lite
+cd $PAIR/src-exp && python tools/check            # the whole check, as AGENTS.md asks before a merge
+cd $PAIR/src-exp/engine                           # Linux only: the wrapped lend tests (GNU ld --wrap)
 cmake -S . -B build/exp-tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=q4_lite \
-      -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=89
-cmake --build build/exp-tests --target single_lend_complement_test split_lend_complement_test   # Linux only: the --wrap link
+      -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=89-real
+cmake --build build/exp-tests --target single_lend_complement_test split_lend_complement_test
 ctest --test-dir build/exp-tests -R "lend_complement"
 ```
 
-The release build adds more options (`tools/packaging/build_cuda_windows.py`, the `args` list): `-DSTRATA_PORTABLE=ON`,
-`-DSTRATA_BUILD_HY4_FLASH=ON` and a list of architectures. They do not change the code paths under test. R3's parity arm checks
-that.
-
 Pass:
 - `ctest` reports 0 failed in `cpu-check`. Here, on Linux, with all four patches: 214 tests, 0 failed, 3 skipped (cloud results,
-  E7). Windows may skip different tests.
-- `build/exp` builds. This is the first real compile of the uncompiled hunks.
-- The two lend tests pass on Linux. On Windows they are not registered (the `--wrap` link is GNU ld only).
+  E7). Windows may skip different tests. The unmodified tree runs 208 of them (patch 2 registers the rest).
+- `build_pair.py` exits 0. This is the first real compile of the uncompiled hunks.
+- The two lend tests pass on Linux. On Windows they are not registered.
 
-## R2. Make the safe test config (no model load, 2 minutes)
+## R2. Make the safe test configs (no model load, 2 minutes)
 
 ```sh
-$PY $TOOLS/safe_test_config.py $CFG $OUT
+$PY $TOOLS/safe_test_config.py $CFG $OUT --exe $BASE                       # test-config.json: the unmodified engine
+$PY $TOOLS/safe_test_config.py $CFG $OUT --exe $EXPE --name exp             # test-config-exp.json
+$PY $TOOLS/safe_test_config.py $CFG $OUT --exe $EXPE --name exp-pc3 --add-args "--prompt-cache 3"   # for R4
 ```
 
-Read what it printed. The test config keeps your two 64K K8V4 slots, the 768 MiB cache, the 16 GiB spill cap and the headroom.
-If your headroom is set with `STRATA_RESIDENT_HEADROOM_GIB` in the environment rather than in the config, set it the same way
-for every arm below.
+Read what it printed. Each test config keeps your two 64K K8V4 slots, the 768 MiB cache, the 16 GiB spill cap and the
+headroom, and names one test engine. If your headroom is set with `STRATA_RESIDENT_HEADROOM_GIB` in the environment rather than
+in the config, set it the same way for every arm below. `ab_engine.py` (R3) overrides the program per arm with `exe=`, so it
+needs only `test-config.json`.
 
 ## R3. The prompt path and the file reads (focus item 1; 6 model loads for the first pass, about 1 hour)
 
 Question: what removes the 85 GB of reads at the lowest cost in prompt speed, and what does each fix cost decode?
 
-All arms use the test config. `ab_engine.py` sends one warm-up, three short chats (their decode speed is the decode number)
-and one long prompt (its prompt speed is the prompt number), with greedy output.
+All arms use the test config, the same model files and the same prompts. `ab_engine.py` sends one warm-up, three short chats
+(their decode speed is the decode number) and one long prompt (its prompt speed is the prompt number), with greedy output.
+It takes each arm's program from `exe=`, so no arm uses the installed engine. Run it from the unmodified tree's `terminal`
+folder: the patches change no Python, so the harness is the same for every arm.
 
 ```sh
-cd $EXP/terminal
+cd $PAIR/src-base/terminal
 $PY $TOOLS/mem_guard.py --abort-gib 3.0 --csv $OUT/r3-mem.csv -- \
   $PY tools/ab_engine.py $OUT/test-config.json \
-    prod: \
-    off:exe=$ENGINE \
-    p2048:exe=$ENGINE,xargs=--prefill\;2048 \
-    p1024:exe=$ENGINE,xargs=--prefill\;1024 \
-    small0:exe=$ENGINE,STRATA_PF_SMALL=0 \
-    reserve:exe=$ENGINE,STRATA_SINGLE_LEND_RESERVE=full \
+    base:exe=$BASE \
+    base-p2048:exe=$BASE,xargs=--prefill\;2048 \
+    base-p1024:exe=$BASE,xargs=--prefill\;1024 \
+    base-small0:exe=$BASE,STRATA_PF_SMALL=0 \
+    exp-off:exe=$EXPE \
+    exp-reserve:exe=$EXPE,STRATA_SINGLE_LEND_RESERVE=full \
     --rounds 1 --long-words 12000 --log $OUT/r3.jsonl | tee $OUT/r3.txt
 $PY $TOOLS/tier_reads.py /tmp/ab_*_r0.log > $OUT/r3-reads.txt
 ```
 
+What each arm is compared with:
+
+| Arm | Against | It answers |
+|---|---|---|
+| `base` | your 0.1.76 numbers (once) | Does the unmodified foundation still show the 85 GB? It is the reference for everything below. |
+| `base-p2048`, `base-p1024` | `base` | What the setting alone costs and saves. No patch involved. |
+| `base-small0` | `base` | Whether the small-card prompt path is part of the reads |
+| `exp-off` | `base` | The default path of the patches: same text, same speed, same reads. Patch 1 is the only default change, and this load does not park, so they should match. |
+| `exp-reserve` | `exp-off` (and `base`) | What the reservation saves in reads and costs in decode |
+
 Notes:
-- `prod` runs the production engine named in the config; `off` runs the test engine with every opt-in off. Together they are
-  the parity check, so no separate run is needed.
 - The `--prefill` given in `xargs` comes after the config's own, and the engine reads flags in order, so it wins. Check the
   "prompt chunk" start-up line in each log.
-- Drop `small0` if R0 showed no "small expert cache" line. Add `half:exe=$ENGINE,STRATA_SINGLE_LEND_RESERVE=50` if `reserve`
-  helps but costs decode.
+- Drop `base-small0` if R0 showed no "small expert cache" line. Add `exp-half:exe=$EXPE,STRATA_SINGLE_LEND_RESERVE=50` if
+  `exp-reserve` helps but costs decode.
 - `--long-words 12000` gives a prompt of roughly 16K tokens (the words are short and common, so check `prompt_n` in the
-  output). Once the first pass is safe, repeat the two or three best arms at `--long-words 36000` (roughly 48K tokens) with
-  `--rounds 2`.
+  output). Once the first pass is safe, repeat the two or three best arms and `base` at `--long-words 36000` (roughly 48K
+  tokens) with `--rounds 2`.
 - The OS file cache carries over between arms. The alternating order in round 2 balances that.
 
 Record per arm:
 - prompt and decode tok/s (the medians `ab_engine.py` prints) and the greedy text (in `r3.jsonl`)
 - file MB of the long request and of the chats (`r3-reads.txt`)
-- the lend lines, the RAM budget line and, for `reserve`, the `EXPERIMENTAL one-GPU lend reservation` line: how many lent slots it
-  reserved, and how many ranked experts (and GiB) it pushed out of the RAM copy. Those are the experts decode now reads from
-  the file.
+- the lend lines, the RAM budget line and, for `exp-reserve`, the `EXPERIMENTAL one-GPU lend reservation` line: how many lent
+  slots it reserved, and how many ranked experts (and GiB) it pushed out of the RAM copy. Those are the experts decode now reads
+  from the file.
 - the lowest available RAM in `r3-mem.csv`
+- `$PAIR/manifest.json`, copied to `$OUT`
 
 Decide:
-1. **Parity.** `off` must give the same greedy text as `prod`, decode within 3% and file reads within 10%. If not, stop: the
-   source does not match production. Read `BUILD.json`, rebuild from that commit with the patches, and repeat.
-2. **Cheapest fix: a setting.** If `p2048` or `p1024` removes the reads and its prompt tok/s on the long prompt is within about
-   5% of `off`, set that `--prefill` in production's config. No code change. Check the decode numbers too: a smaller chunk does
-   not change decode.
-3. **The reservation.** If `reserve` cuts the reads like `p1024` and gives a faster prompt than `p2048`/`p1024`, and decode is
-   within 3% of `off`, it is worth a second round and then an issue upstream. If decode falls by more than 3%, the trade is the
-   one the split measured (#7089: +9% decode with the reservation off on an RTX 4090 + 3090). Then prefer the setting from 2.
-4. **`small0`.** If it changes the reads at the same chunk, the small-card path is part of the cause. Report that separately.
-   It is a default chosen on other cards.
+1. **Default path.** `exp-off` must give the same greedy text as `base`, decode within 3% and file reads within 10%. If not,
+   stop and report it: a patch changed the default path.
+2. **Reference.** If `base` does not show reads of the same order as 0.1.76's 85 GB, record both. The `base` numbers are the
+   reference from now on, and the cause is in the code between `aa611eaf7` and `3c18849` or in the test config.
+3. **Cheapest fix: a setting.** If `base-p2048` or `base-p1024` removes the reads and its prompt tok/s on the long prompt is within
+   about 5% of `base`, that setting is the fix for this computer. No code change. Check decode too: a smaller chunk should not
+   change it.
+4. **The reservation.** If `exp-reserve` cuts the reads like `base-p1024`, gives a faster prompt than `base-p2048` and
+   `base-p1024`, and keeps decode within 3% of `exp-off`, run it a second round. If decode falls by more than 3%, the trade is
+   the one the split measured (#7089: +9% decode with the reservation off on an RTX 4090 + 3090). Then prefer the setting from 3.
+5. **`base-small0`.** If it changes the reads at the same chunk, the small-card path is part of the cause. Report that
+   separately. It is a default chosen on other cards.
 
 ## R4. Recurrent-state copies and the parking floor (focus item 2; 3 model loads, about 1 hour)
 
@@ -278,25 +312,31 @@ repository's tools drive one conversation at a time (`agent_turns_bench.py`) or 
 alternates two growing conversations, so they cannot reproduce two-slot parking. If you have no scriptable driver, record that
 as a gap; this run then waits.
 
-Three arms, one server start each, all with `STRATA_RECURRENT_ACCOUNT=1` and the test config:
+Four arms, one server start each, all with the test config and the same driver script:
 
-| Arm | Extra |
-|---|---|
-| `acct` | nothing |
-| `pc3` | `--prompt-cache 3` (each chain keeps 3 checkpoints, not 6) |
-| `move` | `STRATA_SLOT_CKPT_MOVE=1` (an admission moves one checkpoint into the slot instead of copying it) |
+| Arm | Program | Extra | Compared with |
+|---|---|---|---|
+| `base` | `$BASE` | nothing | your 0.1.76 run (once); the reference for RAM and time to first token |
+| `exp-acct` | `$EXPE` | `STRATA_RECURRENT_ACCOUNT=1` | `base` |
+| `exp-pc3` | `$EXPE` | `STRATA_RECURRENT_ACCOUNT=1`, `--prompt-cache 3` (each chain keeps 3 checkpoints, not 6) | `exp-acct` |
+| `exp-move` | `$EXPE` | `STRATA_RECURRENT_ACCOUNT=1`, `STRATA_SLOT_CKPT_MOVE=1` (an admission moves one checkpoint into the slot instead of copying it) | `exp-acct` |
+
+`--prompt-cache 3` and `STRATA_SLOT_CKPT_MOVE` are settings, but they run on the experimental engine here, because only it
+prints the split. Patch 4 only prints. Patch 1 changes what happens when a park is refused, so `base` against `exp-acct` shows
+whether it matters on this load. If a setting wins, confirm it once on `$BASE` before using it.
 
 ```sh
-cd $EXP/terminal
+cd $PAIR/src-base/terminal
 # one arm: start the server under the guard, run your driver against it, stop the server
-STRATA_RECURRENT_ACCOUNT=1 $PY $TOOLS/mem_guard.py --abort-gib 3.0 --csv $OUT/r4-acct-mem.csv -- \
-  $PY serve/server.py --engine strata --config $OUT/test-config.json --port 8090 &
+STRATA_RECURRENT_ACCOUNT=1 $PY $TOOLS/mem_guard.py --abort-gib 3.0 --csv $OUT/r4-exp-acct-mem.csv -- \
+  $PY serve/server.py --engine strata --config $OUT/test-config-exp.json --port 8090 &
 # … wait until http://127.0.0.1:8090/v1/models answers, run the driver at 16K first, then at 64K …
-# the engine's log is $OUT/test-server.log (set by the test config); copy it to $OUT/r4-acct.log before the next arm
+# the engine's log is $OUT/test-server-exp.log; copy it to $OUT/r4-exp-acct.log before the next arm
 ```
 
-For `pc3`, make a second test config with `--prompt-cache 3` added to its `args`. For `move`, set the variable in the environment
-of the server.
+The other arms change only the config or the environment: `base` uses `test-config.json` without `STRATA_RECURRENT_ACCOUNT`,
+`exp-pc3` uses `test-config-exp-pc3.json`, and `exp-move` uses `test-config-exp.json` with `STRATA_SLOT_CKPT_MOVE=1` added to
+the server's environment.
 
 Record per arm:
 - every `recurrent state in RAM: …` line: main chain, slot chains, parked images, pool, spill writer, and the total outside
@@ -311,8 +351,11 @@ Decide:
   in the architecture review.
 - **Writer-held images are large:** the next patch frees them right after `put()` and after `park_slot` (`spill_reclaim()`, one or
   two lines).
-- **`pc3` or `move` keeps RAM above the floor with no longer time to first token:** set it in production now. No code.
-- **The guard stopped `acct` but not `pc3` or `move`:** the same, and record the margin.
+- **`exp-pc3` or `exp-move` keeps RAM above the floor with no longer time to first token:** confirm that setting once on `$BASE`
+  (one more load). Then it is a fix that needs no code.
+- **The guard stopped `exp-acct` but not `exp-pc3` or `exp-move`:** the same, and record the margin.
+- **`base` and `exp-acct` differ in parked or refused parks, or in the lowest RAM:** that is patch 1 at work. Record which
+  conversations each kept.
 
 ## R5. Later (not part of the minimum)
 
@@ -328,17 +371,18 @@ Decide:
 | Run | Model loads | GPU time | Answers |
 |---|---|---|---|
 | R0 | 0 | none | Which of the lend, soft-fallback and prompt-path explanations fits the 85 GB |
-| R1 | 0 | none (compile) | Whether the four patches build and pass on this PC |
-| R2 | 0 | none | A test config that cannot change production |
-| R3 | 6 (first pass), +4 to 6 (second) | about 1-2 h | The cheapest fix for the reads, its prompt cost and its decode cost; parity of source and production |
-| R4 | 3 | about 1 h | Who holds the recurrent-state copies; whether a setting is enough |
+| R1 | 0 | none (compile) | Two engines from one commit with matching settings; whether the patches build and pass on this PC |
+| R2 | 0 | none | Test configs that cannot change production |
+| R3 | 6 (first pass), +4 to 6 (second) | about 1-2 h | The cheapest fix for the reads, its prompt cost and its decode cost; whether the patches keep the default path |
+| R4 | 4 (+1 to confirm a setting) | about 1 h | Who holds the recurrent-state copies; whether a setting is enough |
 | R5 | 1-5 | later | Problem 8 offline; admission; slot cost |
 
-R0 to R2 need no GPU time. R3 and R4 are the minimum GPU set: about 9 model loads for the first pass.
+R0 to R2 need no GPU time. R3 and R4 are the minimum GPU set: about 10 model loads for the first pass.
 
 ## What this plan does not cover
 
 - Anything past 64K tokens, four slots, or a large RAM conversation cache (deprioritized by you).
 - A Windows run of the wrapped lend tests. They link with GNU ld `--wrap` and are Linux-only in CMake.
+- Any comparison with the installed 0.1.76 engine beyond R3's one look at the `base` reads. No backport to 0.1.76 is planned.
 - Elastic host K/V and "slot 0 is the solo session". Both are static designs so far (architecture review, problems 5 and 6),
   with no patch to test.

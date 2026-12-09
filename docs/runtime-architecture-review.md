@@ -23,6 +23,12 @@ machine by the doc named. None was measured for this review.
 next section. The problem sections keep revision 1's text and add a "Revision 2" paragraph where the new work changed the
 answer. One revision-1 claim was wrong and is corrected in problem 5.
 
+**Revision 3 (same day).** Development no longer follows the installed 0.1.76. The foundation is upstream `main`, pinned at
+`3c18849` (still upstream's newest `main` on 2026-12-09), and validation compares an unmodified build of it against the
+experimental build, made with the same settings ([local validation plan](local-validation-plan.md), revision 3). 0.1.76's
+numbers stay as the historical reference that set the priorities. The section "Upstream pull requests after the foundation"
+says which open upstream work touches these problems and what that means for each experimental patch.
+
 ## Revision 2: priorities for the reference computer
 
 The computer: RTX 4060 Laptop (Ada, SM 8.9, 8 GB VRAM), i9-13950HX, 32 GB DDR5. Native GGUF Qwen4-35B-A3B GSQ-RCO IQ3_XXS on

@@ -1,8 +1,9 @@
 """Make a test copy of a production run config, so a benchmark cannot change what production uses.
 
-    python safe_test_config.py PROD_CONFIG.json OUT_DIR [--min-free-mib 4096]
+    python safe_test_config.py PROD_CONFIG.json OUT_DIR [--min-free-mib 4096] [--exe PROGRAM] [--name NAME] [--add-args "..."]
 
-It writes OUT_DIR/test-config.json and prints every change. The production file is only read.
+It writes OUT_DIR/test-config.json (OUT_DIR/test-config-NAME.json with --name) and prints every change. The production file
+is only read.
 
 What it changes, and why:
 - "expert_profile_save" (and "_every") are removed, and so is any `--expert-profile-save` in "args": the server would
@@ -11,9 +12,12 @@ What it changes, and why:
   adopt, evict or replace production's spilled conversations.
 - `--conversation-cache-min-free-mib` is raised to at least --min-free-mib (default 4096): the engine then refuses or spills
   a park before the memory guard has to stop the run. The engine's own default is 2560.
-- "log" goes to OUT_DIR/test-server.log and "port" to 8090 (the benchmark tools set their own port and log as well).
+- "log" goes to OUT_DIR/test-server.log (test-server-NAME.log) and "port" to 8090 (the benchmark tools set their own port
+  and log as well).
+- With --exe, "exe" names that program (a test build) instead of production's engine.
+- With --add-args, those arguments are added after production's, so they win where the engine reads the last value.
 
-Everything else, the engine, the model, the context, the slots and the caches, is kept as production has it.
+Everything else, the model, the context, the slots and the caches, is kept as production has it.
 Standard library only. Tested with --selftest.
 """
 from __future__ import annotations
@@ -37,7 +41,8 @@ def _drop_flag(args: list[str], flag: str, has_value: bool) -> tuple[list[str], 
     return out, dropped
 
 
-def make_test_config(cfg: dict, out_dir: str, min_free_mib: int) -> tuple[dict, list[str]]:
+def make_test_config(cfg: dict, out_dir: str, min_free_mib: int, exe: str | None = None, name: str = "",
+                     add_args: list[str] | None = None) -> tuple[dict, list[str]]:
     c = json.loads(json.dumps(cfg))
     notes = []
     for k in ("expert_profile_save", "expert_profile_save_every"):
@@ -62,8 +67,14 @@ def make_test_config(cfg: dict, out_dir: str, min_free_mib: int) -> tuple[dict, 
     floor = max(min_free_mib, old or 0)
     args += ["--conversation-cache-min-free-mib", str(floor)]
     notes.append(f"--conversation-cache-min-free-mib {old if old is not None else '2560 (default)'} -> {floor}")
+    if add_args:
+        args += add_args
+        notes.append("added " + " ".join(add_args))
     c["args"] = args
-    c["log"] = os.path.join(out_dir, "test-server.log")
+    if exe:
+        notes.append(f"exe {c.get('exe')!r} -> {exe!r}")
+        c["exe"] = exe
+    c["log"] = os.path.join(out_dir, f"test-server-{name}.log" if name else "test-server.log")
     c["port"] = 8090
     notes.append(f"log -> {c['log']}, port -> 8090")
     return c, notes
@@ -86,6 +97,9 @@ def selftest() -> int:
     assert t["exe"] == prod["exe"] and prod["port"] == 8080 and "expert_profile_save" in prod   # production untouched
     t2, _ = make_test_config({"args": ["--conversation-cache-min-free-mib", "6000"]}, d, 4096)
     assert t2["args"][t2["args"].index("--conversation-cache-min-free-mib") + 1] == "6000"     # a higher floor is kept
+    t3, _ = make_test_config(prod, d, 4096, exe="/b/exp/strata", name="pc3", add_args=["--prompt-cache", "3"])
+    assert t3["exe"] == "/b/exp/strata" and t3["args"][-2:] == ["--prompt-cache", "3"]
+    assert t3["log"].endswith("test-server-pc3.log") and prod["exe"] == "C:/Strata/engine/strata.exe"
     print("safe_test_config selftest: PASS")
     return 0
 
@@ -95,6 +109,9 @@ def main() -> int:
     ap.add_argument("config", nargs="?")
     ap.add_argument("out_dir", nargs="?")
     ap.add_argument("--min-free-mib", type=int, default=4096)
+    ap.add_argument("--exe", help="the engine program the test config runs (a test build), instead of production's")
+    ap.add_argument("--name", default="", help="write test-config-NAME.json and log to test-server-NAME.log")
+    ap.add_argument("--add-args", default="", help="arguments added after production's, split on spaces")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:
@@ -104,8 +121,11 @@ def main() -> int:
     with open(a.config, encoding="utf-8") as f:
         cfg = json.load(f)
     os.makedirs(os.path.join(a.out_dir, "spill"), exist_ok=True)
-    t, notes = make_test_config(cfg, os.path.abspath(a.out_dir), a.min_free_mib)
-    path = os.path.join(a.out_dir, "test-config.json")
+    exe = os.path.abspath(a.exe) if a.exe else None
+    if exe and cfg.get("exe") and os.path.abspath(cfg["exe"]) == exe:
+        print("  note: --exe is production's own engine")
+    t, notes = make_test_config(cfg, os.path.abspath(a.out_dir), a.min_free_mib, exe, a.name, a.add_args.split())
+    path = os.path.join(a.out_dir, f"test-config-{a.name}.json" if a.name else "test-config.json")
     if os.path.abspath(path) == os.path.abspath(a.config):
         raise SystemExit("refusing to write over the production config")
     with open(path, "w", encoding="utf-8") as f:

@@ -1,6 +1,6 @@
 # Cloud experiment results (CPU only, no model)
 
-Date: 2026-12-09, revised the same day (E6-E9, patches 3 and 4). Strata commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5`
+Date: 2026-12-09, revised the same day (E6-E9, patches 3 and 4; E10 for revision 3). Strata commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5`
 (2026-12-08), engine 0.1.74 in the docs (CMake says 0.1.78); production on the reference computer is 0.1.76.
 
 Every experiment here ran in a cloud container with no GPU and no model weights. The container had 4 CPU cores and 15 GiB of RAM,
@@ -28,6 +28,7 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E7 | Patches 3 and 4 against the CPU preset (revision 2) | each branch, and all four patches together | 208/208 per branch; 214/214 for the four together; 3 skipped each time | Real run, CPU |
 | E8 | Host syntax check of `generate.cpp` (revision 2) | `generate.cpp` at `3c18849` and with patches 1-4 | Passes with stub CUDA headers and the q4_lite defines. Not a compile. | Real run, CPU |
 | E9 | Patch application from the base commit (revision 2) | the commands in the validation plan, R1 | All four apply to `3c18849` in a fresh clone; `git am` and cherry-pick give the same tree | Real run, fresh clone |
+| E10 | An unmodified and an experimental build from one commit (revision 3) | `build_pair.py` on `3c18849` and `exp/stack-3c18849` | Same settings, both build; the conversation cache test passes 14,408 checks unmodified and 14,422 with the patches | Real run, CPU |
 
 ## E0. The CPU test preset
 
@@ -368,6 +369,37 @@ https://github.com/reldo-dev/Strata`), with the plan's commands as written:
 
 A first attempt with `git am -k` also applied cleanly, but `-k` keeps `[PATCH]` in each title as well; the plan uses
 `--keep-non-patch`. Not tested: PowerShell's `Get-ChildItem` form, and Windows `tar` (both ship with Windows 10 and later).
+
+## E10. An unmodified and an experimental build from one commit (revision 3)
+
+Revision 3 compares two engines built here from the same commit with the same settings, not the test engine against production
+0.1.76. `docs/cloud-experiments/build_pair.py` makes both: two detached worktrees (the foundation and the experimental branch),
+one configure line for both, one build target, and a `manifest.json` with both commits, the patches between them, the compilers
+CMake found and each program's SHA-256. It stops (exit 2) if the experimental branch is not built on the foundation, if the two
+builds differ in compiler, compiler version, build type, CUDA architectures, flags, generator or geometry, or if a worktree has
+local changes.
+
+Tested on 2026-12-09, in this container, with the cpu-check preset's settings and the conversation cache test as the target (no
+CUDA here):
+
+```sh
+python3 docs/cloud-experiments/build_pair.py --selftest --repo . \
+    --base 3c18849d1ec6a9d737c05a691b0f339f502da6e5 --exp exp/stack-3c18849
+```
+
+- `exp/stack-3c18849` is the four experimental commits cherry-picked onto `3c18849`, unchanged. Its tree is
+  `a167601ae9aed82711a1b9e41bac7be37adc3c1a`, the tree E7 and E9 tested.
+- Both trees configured with the same arguments; the settings check found no difference; both worktrees were clean.
+- `conversation_cache_test`: 14,408 checks passed on the unmodified build and 14,422 on the experimental one (patches 1 and 4
+  add the 14). The two programs differ, as they must.
+- Total time 19 s on 4 cores.
+
+Not tested: the CUDA build of `strata` itself (no nvcc here), and Windows. On Windows the script needs the compilers on the
+PATH, as the release build does ("x64 Native Tools" prompt). The settings check reads the CUDA compiler version from CMake's
+own files, so it covers a CUDA toolkit that changed between the two builds.
+
+`safe_test_config.py` gained `--exe`, `--name` and `--add-args`, so each test config names one test engine and never the
+installed one. Its self-test covers them and still checks that the production config is only read.
 
 ## Patch 3: one-GPU lend reservation (revision 2)
 
