@@ -3,6 +3,8 @@
     python validate_local.py --plan validate-plan.json            # check, run every arm, summarise
     python validate_local.py --plan validate-plan.json --check    # the checks only; nothing starts
     python validate_local.py --plan validate-plan.json --resume   # skip the arms that already finished cleanly
+    python validate_local.py --plan validate-plan.json --baseline # the first arm (A1) only; --resume runs the rest
+    python validate_local.py --plan validate-plan.json --arms A1,A6   # these arms only (an "optional_arms" one too)
     python validate_local.py --selftest                           # the dry run against the server's mock engine
 
 It only puts together the tools next to it: safe_test_config.py (a test copy of the production config per arm),
@@ -17,7 +19,12 @@ What it does, in order:
    - the port is free and no other `strata` engine runs (stop production first: `strata launch --stop`);
    - the laptop is on mains power (a battery run is slower; --allow-battery to override);
    - the model files and the driver scripts exist; there is room on the disk; swap, CPU governor, platform profile,
-     the OS and glibc are recorded; `sudo -n` works when the plan drops the page cache.
+     the OS and glibc are recorded; `sudo -n` works when the plan drops the page cache;
+   - the benchmark drivers' own arguments, before any model is loaded: each driver line of the plan is checked against
+     the driver's `--help` (every --option of the line must be one it lists), then run as written against server.py's
+     mock engine for up to `driver_check_s` seconds (default 90). An argument error (exit 2, "usage:", "unrecognized
+     arguments", "the following arguments are required") fails the check; a run that was only cut by the time limit is
+     fine (its arguments were taken). Its files are kept in OUT/driver-check/.
 2. For each arm, in the plan's order:
    - its own folder OUT/arms/ARM with its own test config, log and spill folder (emptied before the start), so no arm
      appends to another's log or adopts the conversations another spilled;
@@ -36,7 +43,11 @@ What it does, in order:
 4. OUT/summary.json and OUT/summary.md: one row per arm (exit codes, the guard, lowest Available RAM, peak anonymous
    and locked memory of the process tree, swap, expert reads, GPU temperature and throttling, the expert RAM, times).
 
-Exit code: 0 every arm finished cleanly, 1 a check failed, 2 an arm failed. Standard library only.
+Arms. The plan's "arms" run in their order; "optional_arms" run only when --arms names them (A6-orig, the K/V pool as
+the pull request has it). --baseline runs the first arm only, so its numbers can be looked at before the other arms run;
+--resume then keeps it and runs the rest. An arm that is not run this time keeps its row from OUT/summary.json.
+
+Exit code: 0 every arm that was asked for finished cleanly, 1 a check failed, 2 an arm failed. Standard library only.
 """
 from __future__ import annotations
 
@@ -46,6 +57,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -222,18 +234,145 @@ def load_plan(path: str) -> dict:
     p.setdefault("common_args", "")
     p.setdefault("smoke_driver", True)
     p.setdefault("keep_spill", False)
+    p.setdefault("driver_check", True)
+    p.setdefault("driver_check_s", 90)
+    p.setdefault("optional_arms", [])
     for k in ("out", "prod_config", "manifest", "server", "drivers", "arms"):
         if k not in p:
             raise SystemExit(f"validate_local: the plan has no \"{k}\"")
-    names = [a["name"] for a in p["arms"]]
+    names = [a["name"] for a in p["arms"] + p["optional_arms"]]
     if len(set(names)) != len(names):
         raise SystemExit(f"validate_local: arm names repeat: {names}")
     builds = {b: v for b, v in json.load(open(p["manifest"], encoding="utf-8"))["builds"].items()}
-    for a in p["arms"]:
+    for a in p["arms"] + p["optional_arms"]:
         if a["build"] not in builds:
             raise SystemExit(f"validate_local: arm {a['name']}: build {a['build']!r} is not in the manifest ({sorted(builds)})")
     p["_builds"] = builds
+    p["_order"] = list(p["arms"]) + list(p["optional_arms"])
     return p
+
+
+def select_arms(plan: dict, names: list[str] | None = None, baseline: bool = False) -> dict:
+    """The plan with only the arms to run now in "arms" (in the plan's order); "_order" keeps them all."""
+    if baseline:
+        names = [plan["arms"][0]["name"]]
+    if not names:
+        return plan
+    known = {a["name"] for a in plan["_order"]}
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        raise SystemExit(f"validate_local: --arms: no arm {unknown} in the plan ({sorted(known)})")
+    return dict(plan, arms=[a for a in plan["_order"] if a["name"] in names])
+
+
+# --------------------------------------------------------------------------------------------------- driver arguments
+
+USAGE_RE = re.compile(r"^usage:|unrecognized arguments|the following arguments are required|error: argument ",
+                      re.M | re.I)
+OPTION_RE = re.compile(r"(?<![\w-])(--[A-Za-z0-9][\w-]*)")
+
+
+def driver_options(line: str) -> list[str]:
+    """The --options a driver line passes (the name only: `--out=X` is `--out`)."""
+    try:
+        toks = shlex.split(line)
+    except ValueError:
+        toks = line.split()
+    return [t.split("=", 1)[0] for t in toks if t.startswith("--") and len(t) > 2]
+
+
+def driver_help(line: str, timeout: float = 30) -> tuple[int | None, str]:
+    """`<interpreter> <script.py> --help` of a driver line: its exit code and text (None: no .py in the line)."""
+    try:
+        toks = shlex.split(line)
+    except ValueError:
+        return None, "the line does not parse"
+    i = next((k for k, t in enumerate(toks) if t.endswith(".py")), None)
+    if i is None:
+        return None, "no .py script in the line"
+    try:
+        r = subprocess.run(toks[:i + 1] + ["--help"], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout + r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def unknown_options(line: str, help_text: str) -> list[str]:
+    """The options of the line that the help does not list (argparse takes a unique prefix too: such one is known)."""
+    listed = set(OPTION_RE.findall(help_text))
+    out = []
+    for o in driver_options(line):
+        if o in listed:
+            continue
+        if len([x for x in listed if x.startswith(o)]) == 1:
+            continue
+        out.append(o)
+    return out
+
+
+def check_drivers(plan: dict, py: str) -> list[dict]:
+    """Before any model is loaded: every driver line of the plan against its --help, then run as written against the
+    server's mock engine (run_arm.py --engine mock, the same placeholders as an arm: {base_url} {port} {out} {arm})."""
+    res: list[dict] = []
+    ddir = os.path.join(os.path.abspath(plan["out"]), "driver-check")
+    if os.path.isdir(ddir):
+        shutil.rmtree(ddir)
+    os.makedirs(ddir)
+    subst = {"base_url": f"http://127.0.0.1:{plan['port']}", "port": str(plan["port"]), "out": ddir, "arm": "driver-check"}
+    for k, d in enumerate(plan["drivers"]):
+        line = d.format(**subst)
+        rc, text = driver_help(line)
+        name = f"driver {k + 1} arguments (--help)"
+        if rc is None:
+            res.append({"check": name, "status": "warn", "detail": f"{text}: only the run below checks it"})
+        elif rc != 0:
+            res.append({"check": name, "status": "warn", "detail": f"--help exited {rc}: only the run below checks it"})
+        else:
+            bad = unknown_options(line, text)
+            res.append({"check": name, "status": "fail" if bad else "ok",
+                        "detail": f"options the driver does not have: {bad} (its --help: {ddir}/driver-{k + 1}-help.txt)"
+                        if bad else driver_options(line)})
+        open(os.path.join(ddir, f"driver-{k + 1}-help.txt"), "w").write(text)
+    if not port_free(plan["port"]):
+        res.append({"check": "driver run against the mock engine", "status": "fail", "detail": f"port {plan['port']} is in use"})
+        return res
+    cfg = os.path.join(ddir, "mock-config.json")
+    json.dump({"exe": "none", "args": [], "log": os.path.join(ddir, "mock-engine.log")}, open(cfg, "w"))
+    cmd = [py, os.path.join(HERE, "run_arm.py"), "--arm", "driver-check", "--config", cfg, "--server", plan["server"],
+           "--out", ddir, "--port", str(plan["port"]), "--engine", "mock", "--idle", "0", "--ready-timeout", "120",
+           "--driver-timeout", str(plan["driver_check_s"]), "--stop-wait", "10", "--python", plan.get("server_python", py)]
+    for d in plan["drivers"]:
+        cmd += ["--driver", d]
+    log = os.path.join(ddir, "driver-check.log")
+    t = time.time()
+    with open(log, "w") as lf:
+        rc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT).returncode
+    text = open(log, encoding="utf-8", errors="replace").read()
+    try:
+        drivers = json.load(open(os.path.join(ddir, "driver-check-arm.json")))["drivers"]
+    except (OSError, ValueError, KeyError):
+        drivers = []
+    own = {"driver-check.log", "driver-check-arm.json", "driver-check-server.out", "mock-config.json", "mock-engine.log"}
+    files = sorted(f for f in os.listdir(ddir) if f not in own and not re.fullmatch(r"driver-\d+-help\.txt", f))
+    for k, d in enumerate(drivers):
+        name = f"driver {k + 1} run against the mock engine"
+        if d["rc"] == 2 or (d["rc"] not in (0, "timeout") and USAGE_RE.search(text)):
+            res.append({"check": name, "status": "fail", "detail": f"exit {d['rc']}: an argument error (see {log})"})
+        elif d["rc"] in (0, "timeout"):
+            res.append({"check": name, "status": "ok", "detail": f"exit {d['rc']} after {d['t_end'] - d['t_start']:.0f} s"})
+        else:
+            res.append({"check": name, "status": "warn",
+                        "detail": f"exit {d['rc']} (not an argument error; the mock engine's replies are not the model's: "
+                                  f"see {log})"})
+    if len(drivers) != len(plan["drivers"]):
+        res.append({"check": "driver run against the mock engine", "status": "fail",
+                    "detail": f"run_arm exited {rc} after {time.time() - t:.0f} s with {len(drivers)} of "
+                              f"{len(plan['drivers'])} drivers run (see {log})"})
+    elif USAGE_RE.search(text) and not any(r["status"] == "fail" for r in res):
+        res.append({"check": "driver output", "status": "warn", "detail": f"a usage message was printed (see {log})"})
+    res.append({"check": "driver files written against the mock engine", "status": "ok" if files else "warn",
+                "detail": files or "none: check the driver's output options"})
+    return res
 
 
 def binary_of(plan: dict, build: str) -> str:
@@ -352,6 +491,10 @@ def preflight(plan: dict, allow_battery: bool = False) -> list[dict]:
             osr[k] = v.strip('"')
     except OSError:
         pass
+    load1 = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
+    add("system load", "warn" if load1 is not None and load1 > 1.5 else "ok",
+        {"load_1min": load1, "cpus": os.cpu_count(),
+         "note": "something else is running: close it, or the arms compete with it" if load1 and load1 > 1.5 else ""})
     add("system", "ok", {"os": osr.get("PRETTY_NAME"), "kernel": os.uname().release,
                          "glibc": os.confstr("CS_GNU_LIBC_VERSION") if hasattr(os, "confstr") else None,
                          "python": sys.version.split()[0]})
@@ -541,7 +684,8 @@ def write_summary(plan: dict, pre: list[dict], arms: list[dict]) -> None:
     cols = [("arm", "arm"), ("build", "build"), ("rc", "rc"), ("drivers_rc", "drivers"), ("ready_s", "ready s"),
             ("min_available_gib", "min avail GiB"), ("peak_tree_rssanon_mib", "anon MiB"), ("peak_tree_vmlck_mib", "locked MiB"),
             ("peak_swap_used_mib", "swap MiB"), ("tree_read_mib", "read MiB"), ("expert_ram_gib", "expert RAM GiB"),
-            ("gpu_max_temp_c", "GPU max C"), ("gpu_throttle_reasons", "throttle"), ("wall_s", "wall s")]
+            ("gpu_max_temp_c", "GPU max C"), ("gpu_throttle_reasons", "throttle"), ("load_1min_before", "load before"),
+            ("wall_s", "wall s")]
     lines = ["# Local validation summary", "", f"Plan: `{plan.get('_path', '')}`. Exit codes: 0 fine, 3 the memory guard "
              "stopped it, 4 a driver failed or timed out, 5 the server died, 6 never ready, 7 something was left running, "
              "9 not started, 10 void (the arm's feature never started: see require_log).", "", "| " + " | ".join(c[1] for c in cols) + " |", "|" + "---|" * len(cols)]
@@ -562,6 +706,9 @@ def validate(plan: dict, check_only: bool = False, resume: bool = False, allow_b
              force: bool = False, py: str = sys.executable, meminfo_override: dict | None = None) -> int:
     os.makedirs(plan["out"], exist_ok=True)
     pre = preflight(plan, allow_battery)
+    if plan["driver_check"] and not [p for p in pre if p["status"] == "fail" and p["check"] in ("driver scripts", "server.py")]:
+        print("validate_local: checking the drivers' arguments against the mock engine (no model is loaded)", flush=True)
+        pre += check_drivers(plan, py)
     json.dump(pre, open(os.path.join(plan["out"], "preflight.json"), "w"), indent=1, default=str)
     for p in pre:
         print(f"  [{p['status']:4}] {p['check']}: {p['detail'] if p['status'] != 'ok' else ''}"[:200], flush=True)
@@ -571,15 +718,22 @@ def validate(plan: dict, check_only: bool = False, resume: bool = False, allow_b
         return 1
     if check_only:
         return 0
-    prev = {}
+    prev_all = {}
     sp = os.path.join(plan["out"], "summary.json")
-    if resume and os.path.isfile(sp):
-        prev = {a["arm"]: a for a in json.load(open(sp)).get("arms", []) if a.get("rc") == 0}
+    if os.path.isfile(sp):
+        prev_all = {a["arm"]: a for a in json.load(open(sp)).get("arms", [])}
+    prev = {k: a for k, a in prev_all.items() if a.get("rc") == 0} if resume else {}
+    selected = {a["name"] for a in plan["arms"]}
     arms_out, last_stop, base_budget = [], None, None
     mock = plan["engine"] == "mock"
-    for arm in plan["arms"]:
+    for arm in plan.get("_order", plan["arms"]):
         name = arm["name"]
-        if name in prev:
+        if name not in selected:
+            if name in prev_all:                        # not asked for this time: its earlier row stays in the summary
+                arms_out.append(prev_all[name])
+            else:
+                continue
+        elif name in prev:
             print(f"validate_local: {name}: done before, kept (--resume)", flush=True)
             arms_out.append(prev[name])
         else:
@@ -600,6 +754,7 @@ def validate(plan: dict, check_only: bool = False, resume: bool = False, allow_b
             mi = (meminfo_override or {}).get(name)
             rec = run_one(plan, arm, base_budget, py, mi)
             rec["cooldown"] = cool
+            rec["load_1min_before"] = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
             rec["before"] = left
             rec["meminfo_before"] = {k: meminfo().get(k) for k in ("MemAvailable", "SwapTotal", "SwapFree", "Cached")}
             arms_out.append(rec)
@@ -609,7 +764,8 @@ def validate(plan: dict, check_only: bool = False, resume: bool = False, allow_b
             base_budget = arms_out[-1]["expert_ram_gib"]
         write_summary(plan, pre, arms_out)
     print(f"validate_local: summary in {os.path.join(plan['out'], 'summary.md')}")
-    return 0 if all(a.get("rc") == 0 for a in arms_out) and len(arms_out) == len(plan["arms"]) else 2
+    done = {a["arm"]: a.get("rc") for a in arms_out}
+    return 0 if all(done.get(n) == 0 for n in selected) else 2
 
 
 # --------------------------------------------------------------------------------------------------- dry run
@@ -683,11 +839,31 @@ def selftest(py: str) -> int:
                 plan_ = dict(plan_, drivers=per_arm_drivers[arm["name"]])
             return orig_run_one(plan_, arm, bb, py_, mi)
 
+        # the drivers' arguments are checked before anything starts: an option the driver does not have, and a driver
+        # that ends on an argument error without a --help to read
+        t = time.time()
+        bad_opt = dict(pl, out=os.path.join(d, "out-badopt"),
+                       drivers=[pl["drivers"][0] + " --bogus 1"])
+        assert validate(bad_opt, py=py, check_only=True) == 1
+        pre = {p["check"]: p for p in json.load(open(os.path.join(bad_opt["out"], "preflight.json")))}
+        assert pre["driver 1 arguments (--help)"]["status"] == "fail" and "--bogus" in str(pre["driver 1 arguments (--help)"]["detail"]), pre
+        assert not os.path.exists(os.path.join(bad_opt["out"], "arms")), "an arm started after a failed check"
+        usage = f"{py} -c \"import sys; print('usage: conc [--url URL]', file=sys.stderr); sys.exit(2)\""
+        bad_run = dict(pl, out=os.path.join(d, "out-badrun"), drivers=[usage])
+        assert validate(bad_run, py=py, check_only=True) == 1
+        pre = {p["check"]: p["status"] for p in json.load(open(os.path.join(bad_run["out"], "preflight.json")))}
+        assert pre["driver 1 arguments (--help)"] == "warn" and pre["driver 1 run against the mock engine"] == "fail", pre
+        print(f"validate_local selftest: driver argument checks in {time.time() - t:.0f} s")
         globals()["run_one"] = run_one_with
         try:
             t = time.time()
             # force: this container may run other servers' tests; the checks themselves are asserted below
-            rc = validate(pl, py=py, force=True, meminfo_override={"A3": low})
+            # --baseline first (A1 only), then --resume runs the rest and keeps A1
+            assert validate(select_arms(pl, baseline=True), py=py, force=True) == 0
+            s0 = json.load(open(os.path.join(pl["out"], "summary.json")))
+            assert [a["arm"] for a in s0["arms"]] == ["A1"], s0["arms"]
+            assert not os.path.exists(os.path.join(pl["out"], "arms", "A2"))
+            rc = validate(pl, py=py, force=True, resume=True, meminfo_override={"A3": low})
         finally:
             globals()["run_one"] = orig_run_one
         s = json.load(open(os.path.join(pl["out"], "summary.json")))
@@ -716,6 +892,13 @@ def selftest(py: str) -> int:
         assert port_free(8097)
         pre = {p["check"]: p["status"] for p in json.load(open(os.path.join(pl["out"], "preflight.json")))}
         assert pre["binary base: SHA-256"] == "ok" and pre["model files"] == "ok" and pre["driver scripts"] == "ok", pre
+        assert pre["driver 1 arguments (--help)"] == "ok" and pre["driver 1 run against the mock engine"] == "ok", pre
+        assert pre["driver files written against the mock engine"] == "ok", pre
+        # an optional arm runs only when named; the other arms keep their rows
+        opt = dict(pl, optional_arms=[{"name": "A6-orig", "build": "base"}])
+        opt["_order"] = list(opt["arms"]) + opt["optional_arms"]
+        assert [a["name"] for a in select_arms(opt)["arms"]] == ["A1", "A2", "A3", "A3v", "A4", "A5"]
+        assert [a["name"] for a in select_arms(opt, ["A6-orig", "A1"])["arms"]] == ["A1", "A6-orig"]
         # a changed binary is caught before anything starts
         open(os.path.join(d, "bundle", "exp", "strata"), "a").write("# changed\n")
         assert validate(pl, py=py, check_only=True) == 1
@@ -738,6 +921,8 @@ def main() -> int:
     ap.add_argument("--plan")
     ap.add_argument("--check", action="store_true", help="run the checks only")
     ap.add_argument("--resume", action="store_true", help="keep the arms that already finished with exit 0")
+    ap.add_argument("--baseline", action="store_true", help="run the first arm (A1) only; --resume later runs the rest")
+    ap.add_argument("--arms", help="run these arms only, comma-separated (an optional arm too, e.g. A6-orig)")
     ap.add_argument("--allow-battery", action="store_true")
     ap.add_argument("--force", action="store_true", help="start even when a check failed (recorded in the summary)")
     ap.add_argument("--python", default=sys.executable, help="the Python for the tools and server.py (the server's venv)")
@@ -749,6 +934,7 @@ def main() -> int:
         ap.error("give --plan (see validate-plan.example.json)")
     plan = load_plan(a.plan)
     plan["_path"] = os.path.abspath(a.plan)
+    plan = select_arms(plan, [x for x in (a.arms or "").split(",") if x], a.baseline)
     return validate(plan, a.check, a.resume, a.allow_battery, a.force, a.python)
 
 

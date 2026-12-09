@@ -1,5 +1,5 @@
 {
- "_comment": "The local validation plan (docs/local-validation-plan.md, R4) for validate_local.py. ${VARS} come from the environment. Arms A7 and A3b are conditional: add them to a second plan file when their condition holds.",
+ "_comment": "The local validation plan (docs/local-validation-plan.md, R4) for validate_local.py. ${VARS} come from the environment. Arms A7 and A3b are conditional: add them to a second plan file when their condition holds. A6 runs the corrected K/V pool (exp/kv-pool-fix); A6-orig, the pull request as it is (exp/kv-pool), runs only when named: --arms A6-orig. It can hand one request's tokens to another under load (see the runtime review), so its numbers are not a result.",
  "out": "${OUT}",
  "prod_config": "${CFG2}",
  "manifest": "${BUNDLE}/manifest.json",
@@ -22,13 +22,18 @@
  "drivers": ["${PY} ${CONC} --url {base_url} --out {out}/{arm}-conctest2"],
  "arms": [
   {"name": "A1", "build": "base"},
-  {"name": "A2", "build": "stack", "env": {"STRATA_RECURRENT_ACCOUNT": "1"}},
+  {"name": "A2", "build": "stack", "env": {"STRATA_RECURRENT_ACCOUNT": "1"}, "require_log": ["strata serve: request start: "]},
   {"name": "A3", "build": "stack", "add_args": "--prefill 4096",
-   "env": {"STRATA_SINGLE_LEND_RESERVE": "full", "STRATA_RECURRENT_ACCOUNT": "1"}},
-  {"name": "A4", "build": "itl", "env": {"STRATA_BATCH_ITL_TARGET_MS": "150"}},
+   "env": {"STRATA_SINGLE_LEND_RESERVE": "full", "STRATA_RECURRENT_ACCOUNT": "1"},
+   "require_log": ["EXPERIMENTAL one-GPU lend reservation", "strata serve: request start: "]},
+  {"name": "A4", "build": "itl", "env": {"STRATA_BATCH_ITL_TARGET_MS": "150"}, "require_log": ["strata batch: busy (lend cap|piece) "]},
   {"name": "A5", "build": "kvlazy", "expert_budget": "from:A1", "env": {"STRATA_KV_HOST_LAZY": "1"},
    "require_log": ["lazy host K/V pinned to"]},
-  {"name": "A6", "build": "kvpool", "server": "${BUNDLE}/src/kvpool/terminal/serve/server.py",
+  {"name": "A6", "build": "kvpoolfix", "server": "${BUNDLE}/src/kvpoolfix/terminal/serve/server.py",
+   "env": {"STRATA_KV_POOL": "1", "STRATA_KV_POOL_TOKENS": "131072", "STRATA_KV_POOL_VRAM_MIB": "228"}, "require_log": ["strata kv-pool: ON"]}
+ ],
+ "optional_arms": [
+  {"name": "A6-orig", "build": "kvpool", "server": "${BUNDLE}/src/kvpool/terminal/serve/server.py",
    "env": {"STRATA_KV_POOL": "1", "STRATA_KV_POOL_TOKENS": "131072", "STRATA_KV_POOL_VRAM_MIB": "228"}, "require_log": ["strata kv-pool: ON"]}
  ]
 }
