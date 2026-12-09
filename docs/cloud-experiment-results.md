@@ -685,6 +685,7 @@ Corrections to E15:
 
 Validation:
 - `kv_pool_manager_test` on the fix: PASS, 150 seeds of 300 steps, 37 s.
+- A longer run of the same test: 2,000 seeds of 300 steps, 0 failed, 72 min (`-O2`).
 - The same test under ASan and UBSan: PASS, no report.
 - The six known-failure checks still fail as recorded.
 - New checks:
