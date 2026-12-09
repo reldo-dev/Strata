@@ -1,0 +1,251 @@
+{
+ "created": "2026-12-09T19:55:16Z",
+ "base_commit": "3c18849d1ec6a9d737c05a691b0f339f502da6e5",
+ "cmake_args": [
+  "-GNinja",
+  "-DCMAKE_BUILD_TYPE=Release",
+  "-DSTRATA_ENABLE_CUDA=ON",
+  "-DSTRATA_BUILD_TESTS=OFF",
+  "-DSTRATA_NATIVE_EXPERTS=ON",
+  "-DSTRATA_PORTABLE=ON",
+  "-DSTRATA_GEOMETRY=q4_lite",
+  "-DCMAKE_CUDA_ARCHITECTURES=89-real",
+  "-DCMAKE_CUDA_COMPILER=/tmp/claude-0/s/162757938068/scratchpad/cuda129/bin/nvcc",
+  "-DCUDAToolkit_ROOT=/tmp/claude-0/s/162757938068/scratchpad/cuda129"
+ ],
+ "host": {
+  "system": "Linux",
+  "machine": "x86_64",
+  "python": "3.13.18"
+ },
+ "target_system": "Ubuntu 24.04 (glibc 2.39, GLIBCXX_3.4.33)",
+ "driver_needed": "NVIDIA driver 525.60.13 or newer (CUDA 12 minor version compatibility, real SM 8.9 code); 575.51.03 or newer matches the bundled CUDA 12.9 runtime",
+ "builds": {
+  "base": {
+   "commit": "3c18849d1ec6a9d737c05a691b0f339f502da6e5",
+   "tree": "0cee3826c2bcdd5393629cc44a59046352111e8e",
+   "binary": "base/strata",
+   "sha256": "09542de7a68d3b55411a2c83268fd32fb712329756e84f9263d53186e6e1c96f",
+   "built_sha256": "7c9029bf1a769b95da5466d5192f224994eb9115e41de12cb0e73dd5f5afb56a",
+   "rpath": [
+    "$ORIGIN/../lib"
+   ],
+   "rpath_before": [
+    "/tmp/claude-0/s/162757938068/scratchpad/cuda129/lib"
+   ],
+   "needs": {
+    "GCC": "3.0",
+    "GLIBC": "2.38",
+    "CXXABI": "1.3.13",
+    "GLIBCXX": "3.4.32"
+   },
+   "geometry": "q4_lite",
+   "ldd": [
+    "linux-vdso.so.1 (0x00007fdafb62a000)",
+    "libcudart.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/base/../lib/libcudart.so.12 (0x00007fdaf7800000)",
+    "libcublas.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/base/../lib/libcublas.so.12 (0x00007fdaf1000000)",
+    "libcublasLt.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/base/../lib/libcublasLt.so.12 (0x00007fdabec00000)",
+    "libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007fdabe800000)",
+    "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007fdafb52e000)",
+    "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007fdafb4fe000)",
+    "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007fdabe400000)",
+    "/lib64/ld-linux-x86-64.so.2 (0x00007fdafb62c000)",
+    "libdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007fdafb4f9000)",
+    "libpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007fdafb4f4000)",
+    "librt.so.1 => /lib/x86_64-linux-gnu/librt.so.1 (0x00007fdafb4ef000)"
+   ]
+  },
+  "stack": {
+   "commit": "711ee52f3210cd7f0e0b48806c9d92fd42beab6c",
+   "tree": "a167601ae9aed82711a1b9e41bac7be37adc3c1a",
+   "binary": "stack/strata",
+   "sha256": "c25659d67f581972c3163f653d1cd308122aec01e57c8293f4f0713b81ca61e1",
+   "built_sha256": "fa9895dbc131558696d3785a0a355a879ed502393d8441acff0161249cd5b89f",
+   "rpath": [
+    "$ORIGIN/../lib"
+   ],
+   "rpath_before": [
+    "/tmp/claude-0/s/162757938068/scratchpad/cuda129/lib"
+   ],
+   "needs": {
+    "GCC": "3.0",
+    "GLIBC": "2.38",
+    "CXXABI": "1.3.13",
+    "GLIBCXX": "3.4.32"
+   },
+   "geometry": "q4_lite",
+   "ldd": [
+    "linux-vdso.so.1 (0x00007f4d913d2000)",
+    "libcudart.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/stack/../lib/libcudart.so.12 (0x00007f4d8d600000)",
+    "libcublas.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/stack/../lib/libcublas.so.12 (0x00007f4d86e00000)",
+    "libcublasLt.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/stack/../lib/libcublasLt.so.12 (0x00007f4d54a00000)",
+    "libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f4d54600000)",
+    "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f4d912d6000)",
+    "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f4d912a6000)",
+    "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f4d54200000)",
+    "/lib64/ld-linux-x86-64.so.2 (0x00007f4d913d4000)",
+    "libdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007f4d912a1000)",
+    "libpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f4d9129c000)",
+    "librt.so.1 => /lib/x86_64-linux-gnu/librt.so.1 (0x00007f4d91297000)"
+   ]
+  },
+  "itl": {
+   "commit": "b2a2ce7bdde44b2d8b380b6e69e442ef99c21069",
+   "tree": "7b5d2efb878d78c3c91a0116123c756d7b84c941",
+   "binary": "itl/strata",
+   "sha256": "ca13bce98fc11af8db3f034e8fc874188e39c65fd2d89b51dd5feead1a8d8246",
+   "built_sha256": "182b9013ffcc9c5f32a95cc44fbccac15963aee831d35cac2182d69d00959fe6",
+   "rpath": [
+    "$ORIGIN/../lib"
+   ],
+   "rpath_before": [
+    "/tmp/claude-0/s/162757938068/scratchpad/cuda129/lib"
+   ],
+   "needs": {
+    "GCC": "3.0",
+    "GLIBC": "2.38",
+    "CXXABI": "1.3.13",
+    "GLIBCXX": "3.4.32"
+   },
+   "geometry": "q4_lite",
+   "ldd": [
+    "linux-vdso.so.1 (0x00007f2bb5b77000)",
+    "libcudart.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/itl/../lib/libcudart.so.12 (0x00007f2bb1e00000)",
+    "libcublas.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/itl/../lib/libcublas.so.12 (0x00007f2bab600000)",
+    "libcublasLt.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/itl/../lib/libcublasLt.so.12 (0x00007f2b79200000)",
+    "libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f2b78e00000)",
+    "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f2bb5a7b000)",
+    "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f2bb21d2000)",
+    "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f2b78a00000)",
+    "/lib64/ld-linux-x86-64.so.2 (0x00007f2bb5b79000)",
+    "libdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007f2bb5a74000)",
+    "libpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f2bb5a6f000)",
+    "librt.so.1 => /lib/x86_64-linux-gnu/librt.so.1 (0x00007f2bb5a6a000)"
+   ]
+  },
+  "kvlazy": {
+   "commit": "f6759b2eb6a33cf5830c69b387f4789551545f32",
+   "tree": "5a8f8f706741b98aaef3a67dba9220e23508fb3c",
+   "binary": "kvlazy/strata",
+   "sha256": "788db467bf8694f99d9ea88b1a7c23e49a4315840fa88cd9a5e28cd3b28e796f",
+   "built_sha256": "d0141814778bacadbad7b1af99d08bb3a477ff150d270b98aac6f3e9770aac72",
+   "rpath": [
+    "$ORIGIN/../lib"
+   ],
+   "rpath_before": [
+    "/tmp/claude-0/s/162757938068/scratchpad/cuda129/lib"
+   ],
+   "needs": {
+    "GCC": "3.0",
+    "GLIBC": "2.38",
+    "CXXABI": "1.3.13",
+    "GLIBCXX": "3.4.32"
+   },
+   "geometry": "q4_lite",
+   "ldd": [
+    "linux-vdso.so.1 (0x00007f0295139000)",
+    "libcudart.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/kvlazy/../lib/libcudart.so.12 (0x00007f0291400000)",
+    "libcublas.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/kvlazy/../lib/libcublas.so.12 (0x00007f028ac00000)",
+    "libcublasLt.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/kvlazy/../lib/libcublasLt.so.12 (0x00007f0258800000)",
+    "libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f0258400000)",
+    "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0291717000)",
+    "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f02950f6000)",
+    "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0258000000)",
+    "/lib64/ld-linux-x86-64.so.2 (0x00007f029513b000)",
+    "libdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007f02950f1000)",
+    "libpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f02950ec000)",
+    "librt.so.1 => /lib/x86_64-linux-gnu/librt.so.1 (0x00007f02950e7000)"
+   ]
+  },
+  "kvpool": {
+   "commit": "33063c79bbcba64222f13c82034c2901a66e150b",
+   "tree": "1bf6228d0f6319cc7e1f33b29bb48888fa080c4d",
+   "binary": "kvpool/strata",
+   "sha256": "d3eacb1abb171e20a58e5bfb44f06b61c2da667f82f869709de4abfdce6976ca",
+   "built_sha256": "21b02f582b0cee1fcabe450fd39b99693009c982633b3691e042cfdd0b67fa37",
+   "rpath": [
+    "$ORIGIN/../lib"
+   ],
+   "rpath_before": [
+    "/tmp/claude-0/s/162757938068/scratchpad/cuda129/lib"
+   ],
+   "needs": {
+    "GCC": "3.0",
+    "GLIBC": "2.38",
+    "CXXABI": "1.3.13",
+    "GLIBCXX": "3.4.32"
+   },
+   "geometry": "q4_lite",
+   "ldd": [
+    "linux-vdso.so.1 (0x00007f20ee719000)",
+    "libcudart.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/kvpool/../lib/libcudart.so.12 (0x00007f20eaa00000)",
+    "libcublas.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/kvpool/../lib/libcublas.so.12 (0x00007f20e4200000)",
+    "libcublasLt.so.12 => /tmp/claude-0/s/162757938068/scratchpad/bundle-final/strata-validation-3c18849/kvpool/../lib/libcublasLt.so.12 (0x00007f20b1e00000)",
+    "libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f20b1a00000)",
+    "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f20ead17000)",
+    "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f20ee6d6000)",
+    "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f20b1600000)",
+    "/lib64/ld-linux-x86-64.so.2 (0x00007f20ee71b000)",
+    "libdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007f20ee6d1000)",
+    "libpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f20ee6cc000)",
+    "librt.so.1 => /lib/x86_64-linux-gnu/librt.so.1 (0x00007f20ee6c7000)"
+   ]
+  }
+ },
+ "libs": {
+  "libcudart.so.12": {
+   "from": "libcudart.so.12.9.79",
+   "sha256": "a8fe0bbc9beba7e2f751fcd30ccd7943073b5c2458752acf8a06f4541609960b",
+   "size": 758321,
+   "needs": {
+    "GLIBC": "2.17"
+   }
+  },
+  "libcublas.so.12": {
+   "from": "libcublas.so.12.9.2.10",
+   "sha256": "450cdbd20c85dd8667c9f46c0ea25bf07c59d0700cbb3c3bf1bb849dc0dc0d3b",
+   "size": 105140976,
+   "needs": {
+    "GLIBC": "2.17",
+    "GCC": "4.2.0"
+   }
+  },
+  "libcublasLt.so.12": {
+   "from": "libcublasLt.so.12.9.2.10",
+   "sha256": "f1279dd66b4fa37692353c4d32d9b9282be61d7c5f0a644df0a0e420281b1fbf",
+   "size": 749210000,
+   "needs": {
+    "GLIBC": "2.27",
+    "GCC": "4.2.0"
+   }
+  }
+ },
+ "toolkit_lock_packages": 35,
+ "runtime_lock_packages": 9,
+ "cuda_packages": [
+  "cuda-cccl-12.9.27-ha770c72_1.conda",
+  "cuda-cccl_linux-64-12.9.27-ha770c72_1.conda",
+  "cuda-crt-dev_linux-64-12.9.86-ha770c72_2.conda",
+  "cuda-crt-tools-12.9.86-ha770c72_2.conda",
+  "cuda-cudart-12.9.79-h5888daf_0.conda",
+  "cuda-cudart-dev-12.9.79-h5888daf_0.conda",
+  "cuda-cudart-dev_linux-64-12.9.79-h3f2d84a_0.conda",
+  "cuda-cudart-static-12.9.79-h5888daf_0.conda",
+  "cuda-cudart-static_linux-64-12.9.79-h3f2d84a_0.conda",
+  "cuda-cudart_linux-64-12.9.79-h3f2d84a_0.conda",
+  "cuda-driver-dev-12.9.79-h5888daf_0.conda",
+  "cuda-driver-dev_linux-64-12.9.79-h3f2d84a_0.conda",
+  "cuda-nvcc-dev_linux-64-12.9.86-he91c749_2.conda",
+  "cuda-nvcc-impl-12.9.86-h85509e4_2.conda",
+  "cuda-nvcc-tools-12.9.86-he02047a_2.conda",
+  "cuda-nvml-dev-12.9.79-hffce074_1.conda",
+  "cuda-nvrtc-12.9.86-hecca717_1.conda",
+  "cuda-nvvm-dev_linux-64-12.9.86-ha770c72_2.conda",
+  "cuda-nvvm-impl-12.9.86-h4bc722e_2.conda",
+  "cuda-nvvm-tools-12.9.86-h4bc722e_2.conda",
+  "cuda-version-12.9-h4f385c5_3.conda",
+  "libcublas-12.9.2.10-h676940d_0.conda",
+  "libcublas-dev-12.9.2.10-h676940d_0.conda"
+ ],
+ "problems": []
+}
