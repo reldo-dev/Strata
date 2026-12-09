@@ -33,6 +33,9 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E13 | The orchestration against the mock engine (revision 5) | `validate_local.py`, `run_arm.py`, `mem_guard.py`, the server with `--engine mock` | A clean arm, a hung driver, a guard stop, a void arm, a server never ready and an escaped daemon each end with the expected exit code and nothing left running. A guard stop used to leave the server and engine running; fixed. | Real run, CPU, mock engine |
 | E14 | The engines kept as a bundle for Ubuntu 24.04 (revision 5) | five engines from one `build_pair.py` run; `make_bundle.py`; `fetch_bundle.sh` | Settings match; engines need at most GLIBC_2.38 and GLIBCXX_3.4.32; the runtime from a 9-package lockfile is byte-identical; fetched from the fork's branch into an empty folder, every checksum matched | Real run, CPU |
 | E15 | #8908 under failure injection, random sequences and sanitizers (revision 5) | `KvPoolManager` with a fake CUDA driver; the branch's `server.py` with a fake engine | 428 injected failures all roll back; ASan and UBSan clean; 10 server findings shown by tests. A larger pool gives a smaller VMM budget; a restart during a pool wait desynchronises the server. | Real run, CPU |
+| E16 | #8908's request isolation, fixed on a separate branch (revision 6) | `exp/kv-pool-fix`'s `server.py` against the fake pooled engine | The pull request's server gave one request's tokens to another after a restart during a pool wait, and inside a reply under random restarts. Fixed: 42 tests pass (3 known non-isolation findings stay marked), 200 random restart sequences and 300 random load sequences clean, the 14 batch-server test files 186/186 | Real run, CPU, fake engine |
+| E17 | Pool exhaustion without ending the engine (revision 6) | every `--kv-pool` failure path in `generate.cpp`; `KvPoolManager` tests | One path ended the engine (a session restore the pool cannot hold, `--batch 0` only); fixed to refuse. Preemption's shortfall after an allocation failure fixed. Tests 150 seeds, ASan and UBSan clean; the engine compiles, not run on a GPU | Real run, CPU; compile only |
+| E18 | The runner checks the driver's arguments, and a baseline-only mode (revision 6) | `validate_local.py` with the mock engine | A wrong option and a usage error stop the run before any model loads; `--baseline` then `--resume` runs A1 alone, then the rest | Real run, CPU, mock engine |
 | E10 | An unmodified and an experimental build from one commit (revision 3) | `build_pair.py` on `3c18849` and `exp/stack-3c18849` | Same settings, both build; the conversation cache test passes 14,408 checks unmodified and 14,422 with the patches | Real run, CPU |
 
 ## E0. The CPU test preset
@@ -570,6 +573,121 @@ What was found (the architecture review lists all, with their lines):
 
 Real run, CPU. Nothing here ran on a GPU: the kernels that read the slab tables, real VMM on the RTX 4060, the speed of
 preemption and re-admission, and the engine's real line order are arm A6's.
+
+## E16. #8908's request isolation, fixed on a separate branch (revision 6)
+
+What it checks: that with `--kv-pool`, a request only ever receives its own tokens, ends exactly once, and leaves nothing
+held, through pool refusals, cancels, preemption and engine restarts. The pull request (`exp/kv-pool`, `33063c7`) is not
+changed. The fix is on `exp/kv-pool-fix`, which is `exp/kv-pool` plus both test branches, then:
+
+- `81da56f` **[Other]**: `terminal/serve/server.py` only.
+- `864f933` **[Engine]**: the exhaustion fix of E17.
+
+**The bug.** After "ERR BGEN: kvpool full" the server gives its slot and the control lines back and waits for another slot
+to release room. Then it tries again.
+- In the pull request, the retry took the control lines inline, but kept the engine generation (`born`) and the line
+  queues it noted before the wait. After a restart during the wait, its next admission went to the new engine while it
+  read the old engine's queue. The new engine's answer then waited on the control lines, and the next request read it as
+  its own.
+- A first fix only removed that inline take and left it to the slot-pick loop. The loop takes the lines back only after
+  waiting for a slot. With a slot free at once, the admission went out without the control lines and with the old `born`.
+  The trace (`STRATA_BATCH_TRACE=1`) shows it: a `BGEN` sent with `holding False`, `born 1`, while the engine was already
+  generation 2.
+- The fix: after the wait, the request takes the control lines again and notes the engine and queues it now has, as every
+  other re-take in `generate_batched` does (the #4451 rule).
+
+The same commit fixes the other server findings of E15:
+- a release between the engine's check and the wait is no longer missed;
+- a pool that stays full with nothing else running ends after 3 paced tries with `GpuBusy` (HTTP 503, Retry-After 5),
+  instead of an unpaced resend loop;
+- the queue deadline still applies while a refused request waits;
+- a cancel that meets a refusal ends as cancelled;
+- "ERR GEN: kvpool full" on the solo path waits like a slot admission, instead of a 400;
+- the overflow error without `--batch` raises `EngineKvPoolOverflow`.
+
+Three findings stay marked `expectedFailure`, because they are not ownership bugs: F5 (a preempted request has no priority
+over a later one), F8 (a server-side stop frees the slot's cached conversation) and F11 (a waiting request is not counted
+in the status).
+
+**New tests** (class `Isolation` in `test_kv_pool_serve.py`):
+- a restart while two requests wait for the pool;
+- a restart during a slot admission's prompt read;
+- a restart during a solo leg;
+- a cancel while waiting, then a restart;
+- a pool that stays full: a 503, the same engine process, and exact replies after;
+- seeded random restarts (`STRATA_KVPOOL_RESTART_SEEDS`, 8 by default): 3-6 requests of every kind (slot, solo,
+  pool-refused, preempted, cancelled), then a restart at a random moment.
+
+Every test checks four things:
+- each request's tokens are a prefix of its own reply, and the whole reply when it completed;
+- an error is one of `EngineDied`, `EngineClosing`, `GpuBusy` or `QueueWaitExpired`;
+- the next two requests read exactly their own replies;
+- slots, claims, waiters and the control lock are free, with no frame dropped as stale.
+
+| Run | Pull request's server (`cc84a47`) | Fixed server (`81da56f`) |
+|---|---|---|
+| `test_kv_pool_serve.py`, all | 29 passed, 10 known failures (E15) | 42 passed, 3 known failures (F5, F8, F11), 59 s |
+| `Isolation`, 24 random restart seeds | Requests that never end; a `ValueError` instead of a 503; another request's tokens in a reply, for example `320058, 326000` (a request with seed 13 started its reply inside one with seed 10) and a next request whose first token was another request's | 6 passed |
+| `test_random_restarts`, 200 seeds | not run | passed, 155 s |
+| `test_random_sequences`, 300 seeds (1000-1299) | 500 seeds passed (E15), with finding F14 allowed by the check | passed, 179 s |
+| The 14 batch-server test files | 186 passed (E15) | 186 passed, 7,030 subtests, 147 s |
+
+Real run, CPU, with the fake pooled engine. Not run: the real engine with `--kv-pool`, any GPU.
+
+## E17. Pool exhaustion without ending the engine (revision 6)
+
+What it checks: every path where `--kv-pool` runs out of room or fails an allocation. The engine must refuse the request
+or end only that request, never end itself. An agent read every path in `generate.cpp` of `exp/kv-pool`. The engine
+fix is commit `fc5e215` on the agent's branch, cherry-picked onto `exp/kv-pool-fix` as `864f933`.
+
+| Path | What happens | Ends the engine? |
+|---|---|---|
+| GEN/BGEN admission | Idle owners are reclaimed first; then "ERR … kvpool full" or "budget exceeded" for that request | No |
+| Batch decode growth | Reclaim, then preempt one slot (`BDONE … preempt`); a slot alone over the budget ends with `BDONE … kvpool_full` | No |
+| Solo decode growth | "ERR kvpool full" for that request | No |
+| Resident VRAM overflow | "ERR kvpool resident VRAM overflow" or `BDONE … kvpool_overflow` for that request | No |
+| Owner transfers (admission, yield, hand-back) | Both owners released; the request ends early or reads its prompt from token 0 | No |
+| Parked restore, borrowed prefix, slot read | The image or borrow is dropped and the prompt is read plainly | No |
+| `RESTORE` of a session file | Mapped inside the restore, after device writes began: a file longer than `--kv-pool-tokens`, or pinned RAM running out, gave FATAL and the engine ended | **Yes. Fixed:** owner 0 is mapped before any write, and a failure answers `SERR memory … kvpool full` and keeps the live session |
+| Start-up | Pool init failure falls back to the standard K/V; a VA reservation failure ends the start (not runtime) | Start-up only |
+| A failed small heap allocation in the pool (`new SlabBundle`) | `std::bad_alloc` is not caught: `std::terminate` | Plausible, not fixed (needs a heap failure of a few hundred bytes; the rest of the decode loop has the same exposure) |
+
+Corrections to E15:
+- `RESTORE` refuses `--batch` (`generate.cpp:20567`), so the restore path is not reachable with the reference config's
+  `--batch 2`. It was rated medium; it is an engine exit only with `--batch 0` and a long session file.
+- The preemption shortfall after an allocation failure inside the budget was reported as 0. It now reports the whole
+  need (`kv_pool_preempt_shortfall`), so a victim that frees nothing is not chosen. The old code still freed the cheapest
+  slot, so the effect is small: rated low, not medium.
+
+Validation:
+- `kv_pool_manager_test` on the fix: PASS, 150 seeds of 300 steps, 37 s.
+- The same test under ASan and UBSan: PASS, no report.
+- The six known-failure checks still fail as recorded.
+- New checks:
+  - after a refused or failed `ensure_owner`, owner 0's slabs, index chunks, GDN mapping and data tags are unchanged;
+  - the new shortfall matches the old formula over the budget, and gives the whole need after an injected allocation
+    failure;
+  - a mutation of the helper is caught.
+- CUDA 12.9 build (Release, q4_lite, SM 8.9): `strata` and the test build. `ctest -R kv_pool` 7 of 7.
+
+The engine change is **compiled, not run on a GPU**. Only the laptop can show the `SERR` refusal end to end (with
+`--batch 0`), and a real pinned-RAM shortage during batch decode. The HIP build was not run.
+
+## E18. The runner checks the driver's arguments, and a baseline-only mode (revision 6)
+
+What it checks: that a wrong `conctest2.py` command line is caught before any model loads, and that A1 can run alone
+first. `validate_local.py --selftest`, against the server's mock engine:
+
+| Case | Result |
+|---|---|
+| The plumbing driver with an option it does not have (`--bogus 1`) | The `--help` check fails and names `--bogus`; exit 1; no arm folder is made |
+| A driver without a `.py` script that prints "usage:" and exits 2 | The `--help` check is a warning (none to read); the run against the mock engine fails; exit 1 |
+| The plan's driver line as it is | Both checks pass; the driver's own file is found in `$OUT/driver-check/` |
+| `--baseline`, then `--resume` | The first run writes only A1 and makes no other arm folder; the second keeps A1 and runs the other five, which end with their expected exit codes (E13) |
+| `--arms A6-orig,A1` with an optional arm | Runs those two, in the plan's order |
+
+The check costs about 3 s per driver line, plus the driver's own run against the mock engine (at most 90 s). Real run, CPU,
+mock engine. `conctest2.py` itself is not in the repository, so its own options are checked only on the laptop.
 
 ## Patch 3: one-GPU lend reservation (revision 2)
 

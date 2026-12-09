@@ -33,6 +33,12 @@ says which open upstream work touches these problems and what that means for eac
 review of #8908 with CPU tests against its own code (the section on #8908 below, cloud results E15), the engines kept as a
 bundle for Ubuntu 24.04 (E14), and one command for the whole validation, dry-run against the mock engine (E13).
 
+**Revision 6 (same day).** No new architecture. #8908's server could give one request's tokens to another; it is fixed on a
+separate branch, `exp/kv-pool-fix`, with regression tests (cloud results E16). Pool exhaustion was reviewed path by path: one
+path ended the engine and now refuses instead (E17). The pull request itself (`exp/kv-pool`) is unchanged, and both builds are
+in the bundle under their own names. The runner checks the benchmark driver's arguments before any model loads and can run
+the baseline alone (E18).
+
 ## Revision 2: priorities for the reference computer
 
 The computer: RTX 4060 Laptop (Ada, SM 8.9, 8 GB VRAM), i9-13950HX, 32 GB DDR5. Native GGUF Qwen4-35B-A3B GSQ-RCO IQ3_XXS on
@@ -510,7 +516,32 @@ configuration:
   re-uploads it first); "kvpool full" on the solo path is a 400; the budget rounds up to whole slabs; an unmap failure leaks.
 
 None of this changes the verdict above: the design fits problems 5 and 6. It does say the pull request is not ready to be the
-default for this computer. Arm A6 measures it as it is; if A6 wins, the first two findings come before anything else.
+default for this computer.
+
+**#8908, corrected (revision 6).** The restart finding was worse than revision 5 said. A request that the pool refused could
+send its next admission without the control lines at all, and with the old engine's identity: the new engine's answer then
+went to the next request (cloud results E16 has the trace). Under random restarts the pull request's server also put one
+request's tokens inside another's reply. In a server for several users that is not acceptable, so arm A6 no longer runs the
+pull request as it is. It runs `exp/kv-pool-fix`:
+- the server re-takes the control lines after a pool wait like every other re-take does (#4451);
+- a pool that stays full ends the request with a 503 after three paced tries, and the engine keeps running;
+- the queue deadline and a cancel work during a pool wait;
+- the solo path's "kvpool full" waits instead of a 400.
+- In the engine (E17), a session restore the pool cannot hold is refused before any write, instead of ending the engine.
+  That needs `--batch 0`, so it is not reachable with the reference config; revision 5 rated it medium for the wrong
+  configuration. The preemption shortfall after a pinned-RAM failure is the real need now; rated low.
+
+Can pool exhaustion be handled without ending the engine? On every runtime path, yes, and it was already so except for the
+restore: admission refuses, batch growth preempts or ends one slot, solo growth and overflow end one request, transfers roll
+back (E17's table). Two exposures remain and are not fixed: a `std::bad_alloc` of a few hundred bytes inside the pool would
+end the engine like any other in the decode loop, and pool init failure at start-up falls back to the standard K/V (not
+runtime). On the server side, exhaustion is now bounded: a request either gets room, or ends with a 503 or its queue
+deadline; nothing waits for ever, and no other request is touched.
+
+Left as they are, because they are not ownership bugs: a preempted request has no priority over a later arrival (F5); a
+server-side stop frees the slot's cached conversation (F8, speed); a request waiting for the pool is not counted in the
+status (F11). `STRATA_KVPOOL_MAX_PREEMPTS` is still not a hard bound. The original build stays in the bundle as `kvpool`, for
+arm A6-orig, run only on request.
 
 **#9041 `STRATA_BATCH_ITL_TARGET_MS` (`exp/batch-itl-target`, the pull request unchanged).**
 - What it does: while a slot decodes, each piece of a long prompt read, and the loan of cache slots for it, is capped to
@@ -532,7 +563,7 @@ default for this computer. Arm A6 measures it as it is; if A6 wins, the first tw
 - **Copy-on-write K/V paging** (problem 4), until a workload that branches past 262K tokens is measured.
 - **A unified memory manager** (problem 2), until it is tied to a failure rate.
 
-## Order of work (revision 5)
+## Order of work (revision 6)
 
 Nothing is merged. The experimental branches stay separate until the reference computer has run them. Plan steps named R0-R5
 in the revision 2 and 3 text above refer to the plan's revision 3. In revision 4, R0 is answered by the reports, R1-R3 prepare
@@ -541,13 +572,14 @@ revision 5 the bundle and `validate_local.py` do R1-R3, and the arms keep their 
 
 1. Done in the cloud: the five engines compile and link for SM 8.9 with CUDA 12.9 and are kept as a checked bundle for Ubuntu
    24.04 (cloud results, E11, E12, E14); the orchestration was dry-run against the mock engine (E13); #8908's policy code and
-   server handling have CPU tests (E15).
-2. On the laptop, one command (plan, "The single command"): the checks, then A1-A6, then the summary.
+   server handling have CPU tests (E15); #8908's request isolation and exhaustion are fixed on `exp/kv-pool-fix` (E16, E17).
+2. On the laptop (plan, "The single command"): `--check`, which also runs `conctest2.py`'s command line against the mock
+   engine; then `--baseline` (A1, one load); then `--resume` (A2-A6) and the summary.
 3. A1-A3 (three loads, `conctest2.py` unchanged in each): the Ubuntu reference, the stack's default path with the recurrent-state
    split, and the reservation at chunk 4096 against `--prefill 2048`.
 4. From A2's split: the smallest follow-up for problem 3 (bound the slot chains, or free the spill writer's images after a park),
    or the settings arm A7.
-5. A4-A6: upstream #9041, #8712's lazy host K/V and #8908, each alone.
+5. A4-A6: upstream #9041, #8712's lazy host K/V and #8908 corrected (A6), each alone. #8908 as it is (A6-orig) only on request.
 6. Then "slot 0 is the main session" (problem 5), sized by what A2 and A5 leave.
 
 ## Unresolved assumptions

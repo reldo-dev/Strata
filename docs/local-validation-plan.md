@@ -1,8 +1,13 @@
-# Local validation plan (revision 5, for the reference computer)
+# Local validation plan (revision 6, for the reference computer)
 
 Date: 2026-12-09. Foundation: upstream `Niko1221/Strata` main at `3c18849d1ec6a9d737c05a691b0f339f502da6e5`, pinned.
 
-Revision 5 makes the local run one command. The engines are built in the cloud and kept as a checked bundle. One script checks
+Revision 6 changes three things. Arm A6 now runs a corrected K/V pool (`exp/kv-pool-fix`): the pull request's server could
+hand one request's tokens to another (cloud results E16). The pull request as it is stays in the bundle as `kvpool` and runs
+only when asked (`--arms A6-orig`). The script now runs `conctest2.py`'s real command line against the mock engine before any
+model loads, and `--baseline` runs A1 alone first. A2, A3 and A4 are void, like A5 and A6, when their setting never acts.
+
+Revision 5 made the local run one command. The engines are built in the cloud and kept as a checked bundle. One script checks
 the computer, runs every arm with the memory guard, and writes one summary. The script was dry-run here against the server's mock
 engine, including the failure cases. Revision 4's arms, decisions and reuse of the reports are unchanged.
 
@@ -24,9 +29,15 @@ plugged in:
 curl -fsSLO https://raw.githubusercontent.com/reldo-dev/Strata/exp/validation-bundle/fetch_bundle.sh
 sh fetch_bundle.sh                       # once: download, check every SHA-256, unpack, add the CUDA runtime, make the venv
 B=~/strata-validation/strata-validation-3c18849
-sh $B/tools/run_validation.sh $CFG2 $CONC --check   # the checks only; nothing starts
-sh $B/tools/run_validation.sh $CFG2 $CONC           # every arm, then $OUT/summary.md
+sh $B/tools/run_validation.sh $CFG2 $CONC --check      # the checks only; no model is loaded
+sh $B/tools/run_validation.sh $CFG2 $CONC --baseline   # A1 only (one load); look at $OUT/summary.md
+sh $B/tools/run_validation.sh $CFG2 $CONC --resume     # keeps A1, runs A2-A6, then $OUT/summary.md
 ```
+
+`--check` also runs `conctest2.py` with the plan's exact command line against the server's mock engine for up to 90 seconds,
+so a wrong option stops the run before any model loads (see "What `validate_local.py` does"). `--baseline` gives A1's numbers
+after one load. Compare them with the report's runs before you spend five more loads. `$OUT` is one folder per day
+(`results-DATE`), so `--resume` finds A1 the same day; on another day, set `OUT` to that folder.
 
 `fetch_bundle.sh` is on the bundle branch and the docs branch (`docs/cloud-experiments/fetch_bundle.sh`). It clones the fork's
 branch `exp/validation-bundle` (public, no login), checks the SHA-256 of every part, unpacks the engines, installs the CUDA
@@ -34,8 +45,9 @@ runtime from conda-forge with the exact packages in `runtime-lock.txt` (no root,
 byte for byte against the bundle's checksums. It needs `git`, `curl`, `xz`, `bzip2` and `python3-venv`
 (`sudo apt install python3-venv`). `$CFG2` is the candidate's run config, only read. `$CONC` is `conctest2.py`, run unchanged.
 Its options are not known here: if they are not `--url URL --out PREFIX`, edit the `"drivers"` line of the plan file
-(`tools/validate-plan.example.json`) once. If a run stops halfway, the same command with `--resume` keeps the arms that finished
-cleanly.
+(`tools/validate-plan.example.json`) once. `--check` tells you: it fails on an option that `conctest2.py --help` does not list,
+and on an argument error when it runs. If a run stops halfway, the same command with `--resume` keeps the arms that finished
+cleanly. `--arms A1,A6` runs only those.
 
 The engines are on a branch, not a GitHub release, because this cloud session may not create releases. The CUDA libraries are
 not in git (cuBLAS alone is 715 MiB); the lockfile and the checksums make them reproducible instead.
@@ -44,10 +56,10 @@ What the bundle holds (cloud results, E14):
 
 | Part | What it is |
 |---|---|
-| `base/`, `stack/`, `itl/`, `kvlazy/`, `kvpool/` | The five engines (`strata`), built here from their commits by one `build_pair.py` run with the release settings for SM 8.9 and CUDA 12.9. The library path is set to the bundle's `lib/`. |
+| `base/`, `stack/`, `itl/`, `kvlazy/`, `kvpool/`, `kvpoolfix/` | The six engines (`strata`), built here from their commits by one `build_pair.py` run with the release settings for SM 8.9 and CUDA 12.9. The library path is set to the bundle's `lib/`. `kvpool` is pull request #8908 as it is (`exp/kv-pool`, `33063c7`); `kvpoolfix` is the corrected one (`exp/kv-pool-fix`, `864f933`). Their names, commits and SHA-256s are in the manifest, so the two are never confused. |
 | `lib/` | The CUDA runtime libraries the engines load: `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` (12.9), added by `fetch_bundle.sh` and checked against `SHA256SUMS`. The driver's `libcuda.so.1` comes with the NVIDIA driver. |
 | `runtime-lock.txt`, `toolkit-lock.txt` | The runtime's 9 conda-forge packages, and the whole build toolkit's 35, each with its MD5: the same libraries, or the same compiler, can be installed again. |
-| `src/NAME/terminal/` | The server of each build's commit. Arm A6 runs the K/V pool's own server. |
+| `src/NAME/terminal/` | The server of each build's commit. A6 runs `src/kvpoolfix/`'s server; A6-orig runs `src/kvpool/`'s. |
 | `tools/` | `validate_local.py` and the tools it runs, the plan file, `fetch_bundle.sh`, `run_validation.sh`. |
 | `manifest.json`, `build-manifest.json`, `SHA256SUMS` | Commits, trees, compiler and toolkit versions, both SHA-256s of each engine (as built and as bundled), the library check, and a checksum for every file. |
 
@@ -63,8 +75,14 @@ between the two.
 1. **Checks** (written to `$OUT/preflight.json`; a failed one stops the run before any engine starts): each engine's SHA-256
    against the manifest, `ldd`, `--geometry`; `nvidia-smi`, the driver version, no other process on the GPU, GPU memory in use;
    port 8090 free and no other `strata` engine or server running; mains power; the model files and `conctest2.py` exist; disk
-   space; and, recorded, the CPU governor, the platform profile, swap in use, the OS, kernel and glibc, and whether `sudo -n`
-   can drop the page cache.
+   space; and, recorded, the CPU governor, the platform profile, swap in use, the load average, the OS, kernel and glibc, and
+   whether `sudo -n` can drop the page cache.
+   **The driver's arguments, before any model loads.** Each driver line of the plan is checked against the driver's `--help`:
+   every `--option` in the line must be one it lists. Then the line runs as written against `server.py --engine mock` for up
+   to 90 seconds (`"driver_check_s"`). Exit 2, "usage:", "unrecognized arguments" or "the following arguments are required"
+   fail the check. A run that the time limit cut is fine: its arguments were taken. Its files are kept in `$OUT/driver-check/`,
+   so you can see what `conctest2.py` writes. The mock engine's replies are not the model's, so another non-zero exit is only
+   a warning.
 2. **Each arm** in its own folder `$OUT/arms/ARM`, after the cooldown: its own test config (made by `safe_test_config.py` from
    `$CFG2`), log and spill folder; `mem_guard.py` around `run_arm.py`; first a short plumbing check
    (`plumbing_driver.py`, not a benchmark), then `conctest2.py`; `nvidia-smi` sampled every second. Afterwards it sweeps
@@ -89,7 +107,9 @@ ready; 7 something was left running and had to be killed; 9 not started; 10 void
 | Battery | Not checked. | On battery the check fails (override: `--allow-battery`). |
 | Production or an earlier arm still running | Not checked. | Checked before every arm: no process from an arm folder, port free, nothing on the GPU. |
 | A hung driver | Waited for ever. | A time limit per driver (2 hours by default); the driver and everything it started are stopped. |
-| A feature that falls back quietly | The kv-pool arm without CUDA VMM would have measured the default path. | A5 and A6 must print their start line ("lazy host K/V pinned to", "strata kv-pool: ON"), or the arm is void (exit 10). |
+| A feature that falls back quietly | The kv-pool arm without CUDA VMM would have measured the default path. | A5 and A6 must print their start line ("lazy host K/V pinned to", "strata kv-pool: ON"), or the arm is void (exit 10). Revision 6: A2 and A3 must print the "request start" accounting line, A3 the "one-GPU lend reservation" line, and A4 a "busy lend cap" or "busy piece" line. Each setting prints it only when it acts. |
+| A driver command line that does not match `conctest2.py` (revision 6) | The plan's options are a guess; a wrong one showed only after a model load. | Checked against `--help` and run against the mock engine before any model loads. |
+| Another program using the CPU (revision 6) | Not recorded. | The load average is checked at the start (a warning above 1.5) and recorded before each arm. |
 | A changed or partly copied engine | Not checked. | SHA-256 against the manifest before anything starts. |
 | A warm page cache | `--drop-caches` failed quietly without root. | `run_validation.sh` asks for `sudo` once at the start; every arm records whether the cache was dropped. |
 | Swap | Not recorded. | In every memory sample; a check warns above 512 MiB in use at the start. |
@@ -212,20 +232,22 @@ bundle already did in the cloud.
 
 ```sh
 git clone https://github.com/reldo-dev/Strata $REPO && cd $REPO
-git fetch origin claude/local-inference-runtime-0euzj5 exp/stack-3c18849 exp/batch-itl-target exp/kv-host-lazy exp/kv-pool
+git fetch origin claude/local-inference-runtime-0euzj5 exp/stack-3c18849 exp/batch-itl-target exp/kv-host-lazy exp/kv-pool \
+    exp/kv-pool-fix
 git archive origin/claude/local-inference-runtime-0euzj5 docs/cloud-experiments | tar -x -C ~/strata-tools
 TOOLS=~/strata-tools/docs/cloud-experiments
 $PY $TOOLS/build_pair.py --repo $REPO --out $PAIR --base 3c18849d1ec6a9d737c05a691b0f339f502da6e5 \
     --exp stack=origin/exp/stack-3c18849 --exp itl=origin/exp/batch-itl-target \
-    --exp kvlazy=origin/exp/kv-host-lazy --exp kvpool=origin/exp/kv-pool --target strata \
+    --exp kvlazy=origin/exp/kv-host-lazy --exp kvpool=origin/exp/kv-pool --exp kvpoolfix=origin/exp/kv-pool-fix \
+    --target strata \
     --cmake-arg=-GNinja --cmake-arg=-DCMAKE_BUILD_TYPE=Release --cmake-arg=-DSTRATA_ENABLE_CUDA=ON \
     --cmake-arg=-DSTRATA_BUILD_TESTS=OFF --cmake-arg=-DSTRATA_NATIVE_EXPERTS=ON --cmake-arg=-DSTRATA_PORTABLE=ON \
     --cmake-arg=-DSTRATA_GEOMETRY=q4_lite --cmake-arg=-DCMAKE_CUDA_ARCHITECTURES=89-real
 ```
 
 Then, in a copy of `$TOOLS/validate-plan.example.json`: drop `"bundle_dir"`, set `"manifest"` to `$PAIR/manifest.json` (the
-engines are then the manifest's `build-NAME/strata`), and set `"server"` to `$PAIR/src-base/terminal/serve/server.py` and A6's to
-`$PAIR/src-kvpool/terminal/serve/server.py`. Run `$PY $TOOLS/validate_local.py --plan THAT.json --python $PY`. About 5 minutes per
+engines are then the manifest's `build-NAME/strata`), and set `"server"` to `$PAIR/src-base/terminal/serve/server.py`, A6's to
+`$PAIR/src-kvpoolfix/terminal/serve/server.py` and A6-orig's to `$PAIR/src-kvpool/terminal/serve/server.py`. Run `$PY $TOOLS/validate_local.py --plan THAT.json --python $PY`. About 5 minutes per
 engine on 4 cloud cores; `docs/cloud-experiments/cuda-compile/cloud_cuda_compile.sh` installs the same CUDA 12.9 without root.
 
 The pieces also run by hand, one arm at a time, as in revision 4: `safe_test_config.py`, then `mem_guard.py -- run_arm.py`
@@ -254,7 +276,8 @@ The plan file lists them (`tools/validate-plan.example.json`). Every arm keeps `
 | **A3** | stack | `--prefill 4096`, `STRATA_SINGLE_LEND_RESERVE=full`, `STRATA_RECURRENT_ACCOUNT=1` | A1 | Does the reservation give 4096's prompt speed with 2048's reads and RAM? What does decode lose? |
 | A4 | itl | `STRATA_BATCH_ITL_TARGET_MS=150` | A1 | S2: the chat's p95 and longest gap, gaps over 1 s and 0.5 s, its tok/s, and the 42K document's TTFT; S3 is the control (nothing decodes there, so no change is expected). With `--batch 2` the floor is 1,024 tokens, so 150 ms means "1,024-token pieces while a slot decodes". Count the "busy lend cap" lines. |
 | A5 | kvlazy | `STRATA_KV_HOST_LAZY=1`; `--resident-budget-gib` set to the expert RAM A1's log printed (`"expert_budget": "from:A1"`); void without "lazy host K/V pinned to" | A1 | Pinned host K/V ("lazy host K/V pinned to N cells"), lowest available RAM, the tree's RssAnon/RssShmem, and any "the K/V cannot grow" (it stops the engine). Without the fixed budget the expert copy takes the room the lazy K/V leaves (architecture review), and the arm would measure that instead. Linux only. |
-| A6 | kvpool | `STRATA_KV_POOL=1`, `STRATA_KV_POOL_TOKENS=131072`, `STRATA_KV_POOL_VRAM_MIB=228`; the K/V pool's own server (`src/kvpool/`); void without "strata kv-pool: ON" | A1 | The pool is live only if the engine prints "strata kv-pool: ON" (no CUDA VMM means a fallback to standard K/V; the script then marks the arm void). `STRATA_KV_POOL_VRAM_MIB=228` is needed: from 131072 tokens on, the pool sizes its VMM budget for 262K contexts and 4 slots, which with `--batch 2` gives 97 chunks instead of 114, and then a 16K and a 19K conversation no longer fit together (review finding, cloud results E15). 228 MiB gives back the 114. A restore into a full pool stops the engine (finding F9, static): an exit 5 here is a result, not a harness fault. Then: pinned host K/V, the expert cache's slot count, S3's pause of the running job when the chat is admitted, re-reads from preemption or a dropped idle slot (S1-S4), "kvpool full" errors, lowest available RAM. It also changes speed settings, so read it as a package. |
+| A6 | kvpoolfix | `STRATA_KV_POOL=1`, `STRATA_KV_POOL_TOKENS=131072`, `STRATA_KV_POOL_VRAM_MIB=228`; the corrected pool's own server (`src/kvpoolfix/`); void without "strata kv-pool: ON" | A1 | The pool is live only if the engine prints "strata kv-pool: ON" (no CUDA VMM means a fallback to standard K/V; the script then marks the arm void). `STRATA_KV_POOL_VRAM_MIB=228` is needed: from 131072 tokens on, the pool sizes its VMM budget for 262K contexts and 4 slots, which with `--batch 2` gives 97 chunks instead of 114, and then a 16K and a 19K conversation no longer fit together (review finding, cloud results E15). 228 MiB gives back the 114. The corrected build fixes the server's request isolation (E16) and refuses a session restore the pool cannot hold instead of ending the engine (E17; a restore needs `--batch 0`, so it is not reachable with this config). Then: pinned host K/V, the expert cache's slot count, S3's pause of the running job when the chat is admitted, re-reads from preemption or a dropped idle slot (S1-S4), "kvpool full" errors, lowest available RAM. It also changes speed settings, so read it as a package. |
+| A6-orig (only with `--arms A6-orig`) | kvpool | as A6, with the pull request's own server (`src/kvpool/`) | A6 | Only to show the difference the fix makes. Its server can give one request's tokens to another when the pool refuses an admission (E16), so a quality or isolation failure here is that bug, and its speed numbers are not a result. |
 | A7 (if A2 says so) | stack | `--prompt-cache 3`, `STRATA_SLOT_CKPT_MOVE=1`, `STRATA_RECURRENT_ACCOUNT=1` | A2 | Do the existing settings bound the slot chains? If yes, confirm once on base |
 | A3b (if A3 wins) | base | `--prefill 4096` | A3 | Is it the reservation, and not the Linux page cache, that removed the reads? |
 
@@ -295,12 +318,37 @@ Decide:
    extra session's cost without more re-reads than A1, it is the candidate for problems 5 and 6 together, and our own
    "slot 0 is the main session" is not written.
 
+## The benchmark checklist, applied (revision 6)
+
+This plan was checked by hand against a benchmark checklist (pstack's `benchmark-checklist`, read, not installed). Before a
+run, write the claim, read the driver, look at the machine's load, and interleave if it is busy. Then answer seven questions
+for every result. Where the plan already answers a question, the table says how. Where it does not, the gap is fixed or
+written down.
+
+| Question | How this plan answers it | Gap |
+|---|---|---|
+| The claim | The "Question" column of the arms table, and "Decide" below it, written before the run | None |
+| Read the driver | `--check` runs `conctest2.py`'s real command line against the mock engine and keeps what it writes | `conctest2.py` was not read here: it is not in the repository |
+| A busy machine | The load average is checked at the start (a warning above 1.5) and recorded before each arm; the cooldown waits for the GPU | Desktop programs are not closed for you |
+| 1. Why not twice as fast: name the limiter | Every arm records file reads (`ARM-reads.txt`, the guard's read bytes), GPU clocks and throttle reasons, lowest available RAM and pinned memory. A verdict names one of these as the limiter | None, if the report names it |
+| 2. Was each side tuned | Every arm runs a copy of the candidate config (`$CFG2`) with one change; A1 is the production settings | None |
+| 3. Does it break a limit | Check the arithmetic before believing a gain: file MB per request divided by its time must stay under the SSD's read speed, and a TTFT gain cannot exceed the share of TTFT that file reads took in A1 | Done by hand when reading the summary |
+| 4. Did it error | Driver exit codes, the plumbing driver's HTTP checks, `conctest2.py`'s quality probes (S5) and isolation (S4), "kvpool full" lines (A6), the guard's stop | `conctest2.py`'s own error count is not in the summary; read its files |
+| 5. Does it reproduce: 5 or more runs, alternating, median and range | Not by default: one start per arm (six loads), so a single arm's result is a **ballpark**. The reports showed one run repeats closely (report), which is why. For a change you want to keep, run the two arms five times, alternating: `for i in 1 2 3 4 5; do OUT=$R/pass$i sh run_validation.sh $CFG2 $CONC --arms A1,A3; done`, with `R` a results folder. That is ten loads. Give the median and range; when the ranges overlap, use a rank-sum test (Mann-Whitney) or call it inconclusive | Costs loads: only for a winner |
+| 6. Does it matter | `conctest2.py`'s scenarios are end to end, at real sizes (16K-42K prompts) and real concurrency (`--batch 2`) | None |
+| 7. Did it even happen | Each experimental arm is void unless its setting's own log line appears (A2-A6); the driver check and the plumbing driver run before the benchmark; the expert-RAM line is recorded | None |
+
+Write each verdict the same way. First the word: faster, slower, no measurable difference, or inconclusive. Then the
+number with its unit, how many runs, the range, and the limiter. A verdict is inconclusive when it has no limiter, when one
+side was not tuned, or when questions 4 and 7 were not checked. A one-run result is a ballpark, but questions 4 and 7 still
+apply to it.
+
 ## What is still missing
 
 - **`conctest2.py` itself.** It is not in the repository, so the dry run used `plumbing_driver.py` in its place, and its command
-  line in the plan file is a guess. If you add it to the fork (for example under `docs/cloud-experiments/conctest2/`, without
-  its results), the cloud can run it through `validate_local.py --selftest`'s mock setup and check its options and files before
-  the laptop.
+  line in the plan file is a guess. `--check` now catches a wrong guess on the laptop before any model loads (revision 6). If
+  you add it to the fork (for example under `docs/cloud-experiments/conctest2/`, without its results), the cloud can run the
+  same check earlier.
 - **No Linux measurement yet.** A1 is the first.
 - **A routing trace.** Still none: problem 8's offline replay waits for one `--dump-routing` run on the laptop.
 
@@ -310,7 +358,8 @@ Decide:
 |---|---|---|
 | Fetch and check | 0 | The bundle's checksums, libraries and driver; production stopped; mains power |
 | A1-A3 | 3 | The Ubuntu reference; the patches' default path; who holds the recurrent state; whether the reservation beats `--prefill 2048` |
-| A4-A6 | 1 each | Upstream #9041, #8712's lazy host K/V and #8908, each alone against A1 |
+| A4-A6 | 1 each | Upstream #9041, #8712's lazy host K/V and #8908 (corrected), each alone against A1 |
+| A6-orig | 0-1 | Only on request: #8908 as the pull request has it |
 | A7, A3b | 0-2 | Only on their conditions |
 | Phase-3 check | 1 | The winner with the VM running |
 
