@@ -1,0 +1,16 @@
+image exceeds 2048 MiB from 136192 tokens
+image exceeds 4096 MiB from 273408 tokens
+image exceeds 8192 MiB from 605184 tokens
+budget_MiB,side_tokens,sides_per_turn,order,turns,reread_tokens,refused_parks,superseded_lost,reread_s_at_286tps
+2048,512,1,current,61,6205440,31,0,21697
+2048,512,1,proposed,61,6205440,31,0,21697
+2048,8192,1,current,61,6840320,31,0,23917
+2048,8192,1,proposed,61,6840320,31,0,23917
+4096,512,1,current,61,245760,0,0,859
+4096,512,1,proposed,61,245760,0,0,859
+4096,8192,1,current,61,757760,0,0,2650
+4096,8192,1,proposed,61,757760,0,0,2650
+8192,512,1,current,61,245760,0,0,859
+8192,512,1,proposed,61,245760,0,0,859
+8192,8192,1,current,61,245760,0,0,859
+8192,8192,1,proposed,61,245760,0,0,859

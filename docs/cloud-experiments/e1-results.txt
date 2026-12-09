@@ -1,0 +1,16 @@
+seed=1 ops=200000 puts=120242 ok=62162 refused=58080 | I6 refused-but-changed=559 (entries lost 559) | make_room=29577
+  patched: I6 refused-but-changed=0 (entries lost 0) | make_room=30095 refused=8426 refused-but-changed(I5)=0 | I1=0 I2=0 I3=0 I4=0 order-changed=0 | precheck-equivalence checks=119828 mismatches=0
+seed=2 ops=200000 puts=120098 ok=61267 refused=58831 | I6 refused-but-changed=546 (entries lost 546) | make_room=29875
+  patched: I6 refused-but-changed=0 (entries lost 0) | make_room=29933 refused=8154 refused-but-changed(I5)=0 | I1=0 I2=0 I3=0 I4=0 order-changed=0 | precheck-equivalence checks=120147 mismatches=0
+seed=3 ops=200000 puts=120189 ok=61800 refused=58389 | I6 refused-but-changed=555 (entries lost 555) | make_room=30008
+  patched: I6 refused-but-changed=0 (entries lost 0) | make_room=29936 refused=8309 refused-but-changed(I5)=0 | I1=0 I2=0 I3=0 I4=0 order-changed=0 | precheck-equivalence checks=120175 mismatches=0
+seed=4 ops=200000 puts=120088 ok=61892 refused=58196 | I6 refused-but-changed=581 (entries lost 581) | make_room=29993
+  patched: I6 refused-but-changed=0 (entries lost 0) | make_room=30221 refused=8362 refused-but-changed(I5)=0 | I1=0 I2=0 I3=0 I4=0 order-changed=0 | precheck-equivalence checks=119682 mismatches=0
+seed=5 ops=200000 puts=119643 ok=61437 refused=58206 | I6 refused-but-changed=537 (entries lost 537) | make_room=30448
+  patched: I6 refused-but-changed=0 (entries lost 0) | make_room=30195 refused=8510 refused-but-changed(I5)=0 | I1=0 I2=0 I3=0 I4=0 order-changed=0 | precheck-equivalence checks=119923 mismatches=0
+seed=6 ops=200000 puts=120222 ok=61666 refused=58556 | I6 refused-but-changed=551 (entries lost 551) | make_room=30105
+  patched: I6 refused-but-changed=0 (entries lost 0) | make_room=30176 refused=8635 refused-but-changed(I5)=0 | I1=0 I2=0 I3=0 I4=0 order-changed=0 | precheck-equivalence checks=119913 mismatches=0
+seed=7 ops=200000 puts=120032 ok=61466 refused=58566 | I6 refused-but-changed=535 (entries lost 536) | make_room=30048
+  patched: I6 refused-but-changed=0 (entries lost 0) | make_room=30197 refused=8493 refused-but-changed(I5)=0 | I1=0 I2=0 I3=0 I4=0 order-changed=0 | precheck-equivalence checks=119845 mismatches=0
+seed=8 ops=200000 puts=119620 ok=62441 refused=57179 | I6 refused-but-changed=622 (entries lost 622) | make_room=30170
+  patched: I6 refused-but-changed=0 (entries lost 0) | make_room=30342 refused=8610 refused-but-changed(I5)=0 | I1=0 I2=0 I3=0 I4=0 order-changed=0 | precheck-equivalence checks=119901 mismatches=0

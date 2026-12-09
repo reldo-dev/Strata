@@ -1,0 +1,349 @@
+From 516000a8f62649d0d0e502957cfafdf45cb0949f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 16:54:04 +0000
+Subject: [PATCH] [Engine] conversation cache: a refused park keeps the older
+ copy
+
+put() dropped the entries this conversation supersedes before it asked
+make_room() for space. When make_room() then refused (pinned prefixes or
+the guarded borrow donor held the budget), the park failed and the older
+copy was already gone, so the next turn lost its shared prefix too.
+
+Add room_after_superseded(), a read-only check that asks whether the put
+can succeed once the superseded entries are gone, counting only entries
+that make_room() can never evict. put() runs it first and refuses with
+the cache unchanged. It allocates nothing, so the refusal path keeps the
+no-allocation guarantee the existing test checks. The superseded test is
+moved into one const predicate shared by drop_superseded() and the check.
+
+Tests:
+- conversation_cache_test: the ordinary-refusal case now expects the
+  superseded entry to stay and its prefix to still match (14,410 checks).
+- new conversation_cache_property_test: 6 seeds x 40,000 random steps,
+  checking accounting, bounds, retention, unchanged state on refusal and
+  that the pre-check agrees with a real drop+make_room on a copy
+  (693,839 checks, 0.56 s). Restoring the old order fails 578 checks.
+- Full cpu-check CTest: 209 tests, 0 failed, 3 skipped.
+
+Measured on a 4-core cloud container, CPU only. generate.cpp's own
+park_source path drops superseded entries before calling put() and is
+not changed here; it cannot be compiled without CUDA or HIP.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014PjdGTghhM37B9toPydbBz
+---
+ engine/CMakeLists.txt                         |   5 +
+ .../strata/core/conversation_cache.hpp        |  75 ++++++++--
+ .../core/conversation_cache_property_test.cpp | 131 ++++++++++++++++++
+ engine/src/core/conversation_cache_test.cpp   |  19 +--
+ 4 files changed, 210 insertions(+), 20 deletions(-)
+ create mode 100644 engine/src/core/conversation_cache_property_test.cpp
+
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 4826568..424d117 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -195,6 +195,11 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
+   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
+   target_include_directories(conversation_cache_test PRIVATE include)
+   add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
++  # randomized invariants of the same header (fixed seeds): accounting, bounds, retention, a refused park changes nothing
++  add_executable(conversation_cache_property_test src/core/conversation_cache_property_test.cpp)
++  target_include_directories(conversation_cache_property_test PRIVATE include)
++  target_compile_features(conversation_cache_property_test PRIVATE cxx_std_20)
++  add_test(NAME conversation_cache_property_test COMMAND conversation_cache_property_test)
+   # STRATA_PARK_SEGPOOL_MIB: the arena behind the conversation buffers' segments (header-only; a fake OS counts the calls)
+   find_package(Threads REQUIRED)
+   add_executable(conversation_segment_pool_test src/core/conversation_segment_pool_test.cpp)
+diff --git a/engine/include/strata/core/conversation_cache.hpp b/engine/include/strata/core/conversation_cache.hpp
+index f3fe653..482d8c1 100644
+--- a/engine/include/strata/core/conversation_cache.hpp
++++ b/engine/include/strata/core/conversation_cache.hpp
+@@ -607,24 +607,14 @@ public:
+ #else
+                            std::vector<size_t>* dropped_tokens = nullptr) {
+ #endif
+-        auto held = [&](const ConversationCheckpoint& c) {
+-            if (c.ids == ids && c.imgs == images) return true;
+-            for (const auto& k : checkpoints)
+-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
+-            return false;
+-        };
+         size_t dropped = 0;
+         for (size_t i = 0; i < entries_.size();) {
+             const auto& e = entries_[i];
+-            const ConversationCheckpoint* deepest = nullptr;
+-            for (const auto& c : e.checkpoints)
+-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+ #ifdef STRATA_WITH_LOOP
+-            if (e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
++            if (superseded_at(i, ids, images, checkpoints, cvec, loop_key)) {
+ #else
+-            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
++            if (superseded_at(i, ids, images, checkpoints, cvec)) {
+ #endif
+-                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
+                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
+                 bytes_ -= e.bytes();
+                 erase(i);
+@@ -636,6 +626,38 @@ public:
+         superseded_ += dropped;
+         return dropped;
+     }
++    /// Whether a park of `incoming` bytes (with `held` in flight) gets its room once drop_superseded(ids, images,
++    /// checkpoints, cvec) has run: make_room's own refusal rule, with the copies drop_superseded would drop counted as
++    /// gone.  Call it BEFORE drop_superseded: when it says no, the park is refused with the cache as it was (#5697), so
++    /// the conversation's older snapshot - the one its next turn resumes from - is not dropped for a park that does not
++    /// happen (a snapshot larger than the budget, a pinned shared prefix or the guarded donor in the way).  A refusal
++    /// because of the guarded donor sets guard_blocked(), as make_room does.  No allocation, nothing else changes.
++    bool room_after_superseded(size_t incoming, size_t held, const std::vector<int32_t>& ids,
++                               const std::vector<ConversationImageKey>& images,
++                               const std::vector<ConversationCheckpoint>& checkpoints, bool cvec
++#ifdef STRATA_WITH_LOOP
++                               , uint64_t loop_key = 0
++#endif
++                               ) {
++        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
++        size_t kept = 0, kept_bytes = 0;
++        for (size_t i = 0; i < entries_.size(); ++i) {
++            const bool stays = entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_);
++#ifdef STRATA_WITH_LOOP
++            if (stays && !superseded_at(i, ids, images, checkpoints, cvec, loop_key)) {
++#else
++            if (stays && !superseded_at(i, ids, images, checkpoints, cvec)) {
++#endif
++                ++kept;
++                kept_bytes += entries_[i].bytes();
++            }
++        }
++        if (kept >= slots_ || kept_bytes > budget_ - held - incoming) {
++            if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) guard_blocked_ = true;
++            return false;
++        }
++        return true;
++    }
+     // A batch slot's chain holds one checkpoint (the one its admission copied in), while the main session's parked copy of the same
+     // conversation keeps the whole chain - the root checkpoint at the end of an agent's system prompt and tools among them, the one its
+     // next conversations borrow (borrows()).  Parking the slot (#2526) would drop that copy as superseded (#342: the slot's chain holds its
+@@ -707,8 +729,12 @@ public:
+         const size_t n = image.bytes();
+         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+ #ifdef STRATA_WITH_LOOP
++        if (!room_after_superseded(n, held, image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key))
++            return false;   // refused before anything goes: the older copies of this conversation stay
+         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
+ #else
++        if (!room_after_superseded(n, held, image.live.ids, image.live.imgs, image.checkpoints, image.cvec))
++            return false;   // refused before anything goes: the older copies of this conversation stay
+         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+ #endif
+         if (!make_room(n, held)) return false;
+@@ -756,6 +782,31 @@ private:
+         const size_t total = bytes() + pool_->idle_bytes();
+         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
+     }
++    // drop_superseded's rule for entry i (see there): the same conversation a turn back, whose deepest checkpoint the
++    // outgoing chain holds, or whose live tokens the outgoing ones extend; never the guarded donor
++    bool superseded_at(size_t i, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
++                       const std::vector<ConversationCheckpoint>& checkpoints, bool cvec
++#ifdef STRATA_WITH_LOOP
++                       , uint64_t loop_key = 0
++#endif
++                       ) const {
++        auto held = [&](const ConversationCheckpoint& c) {
++            if (c.ids == ids && c.imgs == images) return true;
++            for (const auto& k : checkpoints)
++                if (k.ids == c.ids && k.imgs == c.imgs) return true;
++            return false;
++        };
++        const auto& e = entries_[i];
++        const ConversationCheckpoint* deepest = nullptr;
++        for (const auto& c : e.checkpoints)
++            if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
++#ifdef STRATA_WITH_LOOP
++        return e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
++#else
++        return e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
++#endif
++               ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images));
++    }
+     // evict_oldest() without handing the memory back (make_room's loop)
+     bool drop_oldest() {
+         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+diff --git a/engine/src/core/conversation_cache_property_test.cpp b/engine/src/core/conversation_cache_property_test.cpp
+new file mode 100644
+index 0000000..e12e4e1
+--- /dev/null
++++ b/engine/src/core/conversation_cache_property_test.cpp
+@@ -0,0 +1,131 @@
++// Randomized model-based check of ConversationCache (header-only, CPU): fixed seeds, so a failure reproduces.
++// Every step applies a random operation - park (put), make_room, guard/unguard, evict_oldest, take of the best match, clear -
++// and checks the cache against what it must hold:
++//   accounting  bytes() is the sum of the parked images' bytes()
++//   bounds      after a successful put: at most `slots` entries and at most the budget less the held bytes
++//   retention   make_room / evict_oldest never remove a pinned entry or the guarded donor
++//   refusal     a refused make_room or put leaves the cache as it was: same entries, same order, same bytes (#5697)
++//   pre-check   room_after_superseded() answers what drop_superseded() then make_room() would, on a copy of the same state
++#include "strata/core/conversation_cache.hpp"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++
++using namespace strata::core;
++
++namespace {
++int failures = 0;
++long checks = 0;
++void check(bool ok, const char* what, uint64_t seed, int step) {
++    ++checks;
++    if (!ok && ++failures <= 10) std::fprintf(stderr, "FAIL (seed %llu, step %d): %s\n", (unsigned long long) seed, step, what);
++}
++
++std::vector<int32_t> conv_ids(int conv, int len) {
++    std::vector<int32_t> v((size_t) len);
++    for (int i = 0; i < len; ++i) v[(size_t) i] = i == 0 ? 1000 + conv : conv * 7919 + i;
++    return v;
++}
++
++// conversation `conv` after `turn` turns of `step` tokens each, with one checkpoint per earlier turn; capacity == size
++// everywhere so that a copy of the cache measures the same bytes() (bytes() counts capacity)
++SavedConversation image(int conv, int turn, int step, size_t payload, bool pin) {
++    SavedConversation s;
++    s.live.ids = conv_ids(conv, (turn + 1) * step);
++    s.live.gdn.resize(payload);
++    for (int k = 1; k <= turn; ++k) {
++        ConversationCheckpoint c;
++        c.ids = conv_ids(conv, k * step);
++        c.gdn.resize(64);
++        c.pinned = pin && k == 1;
++        s.checkpoints.push_back(std::move(c));
++    }
++    s.checkpoints.shrink_to_fit();
++    return s;
++}
++
++// (serial, bytes) of every parked entry, in cache order
++std::vector<std::pair<uint64_t, size_t>> state(const ConversationCache& c, uint64_t max_serial) {
++    std::vector<std::pair<uint64_t, size_t>> out;
++    for (uint64_t k = 1; k <= max_serial; ++k)
++        if (const auto* e = c.find(k)) out.emplace_back(k, e->bytes());
++    std::sort(out.begin(), out.end(), [&](const auto& a, const auto& b) { return c.index_of(a.first) < c.index_of(b.first); });
++    return out;
++}
++}  // namespace
++
++int main() {
++    const int kSteps = 40000;
++    long refused_puts = 0, prechecks = 0;
++    for (uint64_t seed : {1ull, 2ull, 3ull, 4ull, 5ull, 6ull}) {
++        std::mt19937_64 rng(seed);
++        int step = 0;
++        while (step < kSteps) {
++            const size_t budget = 4096 + rng() % 16384, slots = 1 + rng() % 6;
++            ConversationCache cache(budget, slots);
++            uint64_t max_serial = 0, guarded = 0;
++            int turn[5] = {0, 0, 0, 0, 0};
++            for (int op = 0; op < 200 && step < kSteps; ++op, ++step) {
++                const auto before = state(cache, max_serial);
++                const size_t bytes_before = cache.bytes();
++                const int kind = (int) (rng() % 100);
++                const bool pinned_before_guard = false;
++                (void) pinned_before_guard;
++                std::vector<uint64_t> pinned;
++                for (const auto& [k, b] : before) { (void) b; if (cache.find(k)->pinned()) pinned.push_back(k); }
++                if (kind < 60) {
++                    const int c = (int) (rng() % 5);
++                    SavedConversation img = image(c, turn[c], 16, 256 + rng() % (budget / 2 + 1), rng() % 10 == 0);
++                    const size_t held = rng() % 8 == 0 ? rng() % (budget / 3 + 1) : 0;
++                    {
++                        const size_t incoming = rng() % 3 == 0 ? budget + 1 + rng() % 64 : img.bytes();
++                        ConversationCache a = cache, b = cache;
++                        const bool pre = a.room_after_superseded(incoming, held, img.live.ids, img.live.imgs, img.checkpoints, img.cvec);
++                        b.drop_superseded(img.live.ids, img.live.imgs, img.checkpoints, img.cvec);
++                        const bool post = b.make_room(incoming, held);
++                        ++prechecks;
++                        check(pre == post && a.guard_blocked() == b.guard_blocked(), "pre-check agrees with drop_superseded + make_room", seed, step);
++                        check(state(a, max_serial) == before, "pre-check changes nothing", seed, step);
++                    }
++                    if (cache.put(std::move(img), held)) {
++                        ++max_serial; ++turn[c];
++                        check(cache.size() <= slots && cache.bytes() <= budget - std::min(budget, held), "bounds after put", seed, step);
++                    } else {
++                        ++refused_puts;
++                        check(state(cache, max_serial) == before && cache.bytes() == bytes_before, "a refused put leaves the cache as it was", seed, step);
++                    }
++                } else if (kind < 75) {
++                    const size_t incoming = rng() % (budget + 1), held = rng() % 4 == 0 ? rng() % (budget / 2 + 1) : 0;
++                    if (!cache.make_room(incoming, held))
++                        check(state(cache, max_serial) == before && cache.bytes() == bytes_before, "a refused make_room leaves the cache as it was", seed, step);
++                    for (uint64_t k : pinned) check(cache.find(k) != nullptr, "make_room keeps pinned entries", seed, step);
++                    if (guarded && cache.find(guarded) == nullptr)
++                        check(std::none_of(before.begin(), before.end(), [&](const auto& p) { return p.first == guarded; }), "make_room keeps the guarded donor", seed, step);
++                } else if (kind < 82) {
++                    if (guarded) { cache.unguard(); guarded = 0; }
++                    else if (max_serial) { guarded = 1 + rng() % max_serial; if (cache.find(guarded)) cache.guard(guarded); else guarded = 0; }
++                } else if (kind < 90) {
++                    cache.evict_oldest();
++                    for (uint64_t k : pinned) check(cache.find(k) != nullptr, "evict_oldest keeps pinned entries", seed, step);
++                    if (guarded && std::any_of(before.begin(), before.end(), [&](const auto& p) { return p.first == guarded; }))
++                        check(cache.find(guarded) != nullptr, "evict_oldest keeps the guarded donor", seed, step);
++                } else if (kind < 97) {
++                    const auto m = cache.best(conv_ids((int) (rng() % 5), 16 * (1 + (int) (rng() % 6))), {}, true);
++                    if (m.tokens > 0 && !cache.borrows(m) && m.serial != guarded) (void) cache.take(m.index);
++                } else {
++                    cache.clear(); guarded = 0;
++                }
++                size_t sum = 0;
++                for (const auto& [k, b] : state(cache, max_serial)) { (void) k; sum += b; }
++                check(sum == cache.bytes(), "bytes() is the sum of the parked images", seed, step);
++            }
++        }
++    }
++    if (failures) { std::fprintf(stderr, "conversation_cache_property_test: %d of %ld checks FAILED\n", failures, checks); return 1; }
++    std::printf("conversation_cache_property_test: %ld checks passed (%ld refused puts, %ld pre-checks)\n", checks, refused_puts, prechecks);
++    return 0;
++}
+diff --git a/engine/src/core/conversation_cache_test.cpp b/engine/src/core/conversation_cache_test.cpp
+index 40cf27e..81c45f3 100644
+--- a/engine/src/core/conversation_cache_test.cpp
++++ b/engine/src/core/conversation_cache_test.cpp
+@@ -185,8 +185,9 @@ void publication_allocation_failures() {
+             check(cache.index_of(serials[i]) == i - 1, "successful replacement keeps unrelated entries in order");
+     }
+     {
+-        // Ordinary put keeps the baseline order: drop superseded, then refuse
+-        // before queue insertion when a pinned entry leaves too little room.
++        // Ordinary put refuses BEFORE dropping the superseded entry when a pinned
++        // entry leaves too little room (room_after_superseded): the older copy of
++        // the conversation stays for its next turn, and the refusal allocates nothing.
+         ConversationCheckpoint checkpoint;
+         checkpoint.ids = {10, 11}; checkpoint.gdn = {1, 2, 3};
+         auto old = image({10, 11, 12});
+@@ -223,12 +224,14 @@ void publication_allocation_failures() {
+         try { accepted = cache.put(std::move(replacement)); }
+         catch (const std::bad_alloc&) { threw = true; }
+         fail_after = -1; count_allocations = false;
+-        check(!threw && !accepted && allocation_count == 0 && cache.size() == seed_count - 1 &&
+-              cache.find(serials.front()) == nullptr && cache.bytes() == before_bytes - old_bytes &&
+-              cache.superseded() == 1 && cache.evictions() == 0 && replacement.bytes() == replacement_bytes,
+-              "ordinary refusal drops the superseded entry before refusing without queue allocations");
+-        for (size_t i = 1; i < serials.size(); ++i)
+-            check(cache.index_of(serials[i]) == i - 1, "ordinary refusal preserves the other serials in order");
++        check(!threw && !accepted && allocation_count == 0 && cache.size() == seed_count &&
++              cache.find(serials.front()) != nullptr && cache.bytes() == before_bytes &&
++              cache.superseded() == 0 && cache.evictions() == 0 && replacement.bytes() == replacement_bytes,
++              "ordinary refusal keeps the superseded entry and allocates nothing");
++        for (size_t i = 0; i < serials.size(); ++i)
++            check(cache.index_of(serials[i]) == i, "ordinary refusal preserves every serial in order");
++        check(cache.best(std::vector<int32_t>{10, 11, 20, 90}, {}, true).tokens == 2,
++              "after a refused park the older copy still gives the next turn its shared prefix");
+         (void) cache.take(cache.index_of(serials.back()));
+         check(cache.can_fit(replacement_bytes) && cache.put(std::move(replacement)),
+               "ordinary replacement can be retried after the pinned entry is taken");
+-- 
+2.43.0
+
