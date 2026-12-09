@@ -1,6 +1,6 @@
 # Cloud experiment results (CPU only, no model)
 
-Date: 2026-12-09, revised the same day (E6-E9, patches 3 and 4; E10 for revision 3). Strata commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5`
+Date: 2026-12-09, revised the same day (E6-E9, patches 3 and 4; E10 for revision 3; E11-E12 for revision 4). Strata commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5`
 (2026-12-08), engine 0.1.74 in the docs (CMake says 0.1.78); production on the reference computer is 0.1.76.
 
 Every experiment here ran in a cloud container with no GPU and no model weights. The container had 4 CPU cores and 15 GiB of RAM,
@@ -28,6 +28,8 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E7 | Patches 3 and 4 against the CPU preset (revision 2) | each branch, and all four patches together | 208/208 per branch; 214/214 for the four together; 3 skipped each time | Real run, CPU |
 | E8 | Host syntax check of `generate.cpp` (revision 2) | `generate.cpp` at `3c18849` and with patches 1-4 | Passes with stub CUDA headers and the q4_lite defines. Not a compile. | Real run, CPU |
 | E9 | Patch application from the base commit (revision 2) | the commands in the validation plan, R1 | All four apply to `3c18849` in a fresh clone; `git am` and cherry-pick give the same tree | Real run, fresh clone |
+| E11 | CUDA compile for SM 8.9 without a GPU (revision 4) | `strata` of `3c18849` and of the stack, CUDA 12.9; the two wrapped lend tests | Both compile and link with no error and no new warning; both lend tests build against the real toolkit and pass on the CPU | Real run, compile only |
+| E12 | CUDA compile of the three upstream branches (revision 4) | `strata` of `exp/batch-itl-target`, `exp/kv-host-lazy`, `exp/kv-pool` | see the section | Real run, compile only |
 | E10 | An unmodified and an experimental build from one commit (revision 3) | `build_pair.py` on `3c18849` and `exp/stack-3c18849` | Same settings, both build; the conversation cache test passes 14,408 checks unmodified and 14,422 with the patches | Real run, CPU |
 
 ## E0. The CPU test preset
@@ -400,6 +402,35 @@ own files, so it covers a CUDA toolkit that changed between the two builds.
 
 `safe_test_config.py` gained `--exe`, `--name` and `--add-args`, so each test config names one test engine and never the
 installed one. Its self-test covers them and still checks that the production config is only read.
+
+## E11. CUDA compile for SM 8.9 without a GPU (revision 4)
+
+Question: can the cloud catch compile errors before the laptop does?
+
+Setup, all in a scratch folder, nothing system-wide:
+- NVIDIA's download host was blocked in this container. PyPI's CUDA wheels were reachable, but `nvidia-cuda-nvcc-cu12`
+  ships `ptxas` and NVVM without the `nvcc` driver, so it cannot build the engine.
+- conda-forge was reachable. A `micromamba` binary from conda-forge installed CUDA 12.9 (nvcc 12.9.86, cudart, cuBLAS,
+  CCCL, the driver and NVML headers and stubs): 1.4 GB. 12.9 is the toolkit of the release's `cuda12` Windows variant.
+- `docs/cloud-experiments/cuda-compile/cloud_cuda_compile.sh` repeats the whole setup and the builds in one command.
+
+Builds, with `build_pair.py` and the release build's arguments plus `-DSTRATA_GEOMETRY=q4_lite` and
+`-DCMAKE_CUDA_ARCHITECTURES=89-real`, host g++ 13.3, Ninja, 4 jobs:
+- `3c18849` (unmodified): 151 of 151 steps, 66 of them nvcc, 0 errors. About 45 minutes on 4 cores. The program is 60 MB
+  and `strata --geometry` prints `q4_lite`. It links `libcudart`, `libcublas` and `libcublasLt` and needs no `libcuda` to
+  start, so the cloud can link it without a driver.
+- `exp/stack-3c18849` (the four patches): 151 of 151, 0 errors. **This is the first real compile of patch 3's and patch 4's
+  `generate.cpp` hunks** and of patch 3's `expert_source.cpp` change. The warnings of the two builds are the same 57 lines;
+  the one difference is a line number that moved (`generate.cpp`, an unused variable that is in the foundation too).
+- `manifest.json`: settings match (CUDA 12.9.86, `89-real`, the same flags), both worktrees clean.
+
+The wrapped lend tests, with the real toolkit instead of the stub headers of E6: a configure of the stack with CUDA on and
+`STRATA_BUILD_TESTS=ON` succeeds (no duplicate test target from patch 2; it registers `single_lend_complement_test` and
+`split_lend_complement_test`). Both build with nvcc 12.9 and pass on this CPU without a GPU: their CUDA calls are replaced at
+link time (`--wrap`), so nothing reaches a driver.
+
+What this does not show: anything about GPU behaviour, correctness or speed. No kernel ran. The programs take `libstdc++`
+from the toolkit folder through their RPATH and are not meant to be shipped or run.
 
 ## Patch 3: one-GPU lend reservation (revision 2)
 

@@ -139,9 +139,9 @@ git rev-parse origin/exp/stack-3c18849^{tree}   # a167601ae9aed82711a1b9e41bac7b
 | Branch | What it is | Default path | Checked in the cloud |
 |---|---|---|---|
 | `exp/stack-3c18849` | Our four patches: a refused park keeps the older copy (1), five more CPU tests (2), `STRATA_SINGLE_LEND_RESERVE` (3), `STRATA_RECURRENT_ACCOUNT` (4) | Patch 1 changes `put()`'s order when a park is refused; 3 and 4 change nothing when unset | CPU tests; CUDA compile for SM 8.9 (cloud results, E11) |
-| `exp/batch-itl-target` | Upstream #9041 unchanged: `STRATA_BATCH_ITL_TARGET_MS` | unchanged when unset (static) | CPU tests, `batch_read_test` |
-| `exp/kv-host-lazy` | Upstream #8712's lazy host K/V commits only, cherry-picked from #8860 | see the architecture review | CPU tests |
-| `exp/kv-pool` | Upstream #8908 unchanged: `--kv-pool` | see the architecture review | CPU tests |
+| `exp/batch-itl-target` | Upstream #9041 unchanged: `STRATA_BATCH_ITL_TARGET_MS` | unchanged when unset (static) | CPU tests (208, 0 failed), `batch_read_test`; CUDA compile (E12) |
+| `exp/kv-host-lazy` | Upstream #8712's lazy host K/V only (`STRATA_KV_HOST_LAZY`, Linux): three commits cherry-picked from #8860 with `-x` | no default-on change found (static); not byte-identical | CPU tests (209, 0 failed, `kv_lazy_test`); CUDA compile (E12) |
+| `exp/kv-pool` | Upstream #8908 unchanged: `--kv-pool` / `STRATA_KV_POOL` | no default-on change found (static); not byte-identical | CPU tests (208, 0 failed; it adds none); CUDA compile (E12) |
 
 Each branch is one change on `3c18849`. They are never combined here: an arm measures one of them against the unmodified build.
 The `.patch` files on the docs branch give the stack's tree without the branch (cloud results, E9).
@@ -185,7 +185,7 @@ $PY $TOOLS/safe_test_config.py $CFG2 $OUT --exe $PAIR/build-stack/strata --name 
 
 Each config is the candidate's, with one engine named, the floor at 4096, the spill folder and log under `$OUT`, port 8090, and
 no profile save. Check what each printed. A5 and A6 need their own flag or variable (the arms table); add it with `--add-args`
-or `--env` as the table says.
+or `--env` as the table says. Make A5's config after A1 has run: it needs the RAM budget A1's log printed.
 
 ## R4. The arms (one cold start each; every `conctest2.py` scenario in each start)
 
@@ -206,13 +206,14 @@ $PY $TOOLS/mem_guard.py --abort-gib 3.0 --csv $OUT/$A-mem.csv -- \
 | **A1** | base | `test-config-base.json` | the report's candidate runs (once) | The reference on Ubuntu. Same shape as the report's 2048 runs? |
 | **A2** | stack | `test-config-stack.json`, `STRATA_RECURRENT_ACCOUNT=1` | A1 | The patches' default path (only refused parks may differ), and who holds the recurrent-state blocks |
 | **A3** | stack | `test-config-stack-p4096.json`, `STRATA_SINGLE_LEND_RESERVE=full`, `STRATA_RECURRENT_ACCOUNT=1` | A1 | Does the reservation give 4096's prompt speed with 2048's reads and RAM? What does decode lose? |
-| A4 | itl | `test-config-itl.json`, `STRATA_BATCH_ITL_TARGET_MS=150` | A1 | Shorter chat gaps beside the 42K read (S2), and what the read loses |
-| A5 | kvlazy | `test-config-kvlazy.json` plus its opt-in (architecture review) | A1 | Less pinned host K/V per session; no change to park and restore |
-| A6 | kvpool | `test-config-kvpool.json` plus `--kv-pool` (architecture review); server from `$PAIR/src-kvpool` | A1 | See the architecture review: run it only if the review says it applies |
+| A4 | itl | `test-config-itl.json`, `STRATA_BATCH_ITL_TARGET_MS=150` | A1 | S2: the chat's p95 and longest gap, gaps over 1 s and 0.5 s, its tok/s, and the 42K document's TTFT; S3 is the control (nothing decodes there, so no change is expected). With `--batch 2` the floor is 1,024 tokens, so 150 ms means "1,024-token pieces while a slot decodes". Count the "busy lend cap" lines. |
+| A5 | kvlazy | `test-config-kvlazy.json` with `--add-args "--resident-budget-gib G"`, G = the RAM budget A1's log printed; `STRATA_KV_HOST_LAZY=1` | A1 | Pinned host K/V ("lazy host K/V pinned to N cells"), lowest available RAM, the tree's RssAnon/RssShmem, and any "the K/V cannot grow" (it stops the engine). Without the fixed budget the expert copy takes the room the lazy K/V leaves (architecture review), and the arm would measure that instead. Linux only. |
+| A6 | kvpool | `test-config-kvpool.json`; `STRATA_KV_POOL=1`, `STRATA_KV_POOL_TOKENS=131072`; server from `$PAIR/src-kvpool/terminal/serve/server.py` | A1 | First check the start: the pool is live only if the engine's ready line names `kvpool` (no CUDA VMM means a fallback, and the arm is void). Then: pinned host K/V, the expert cache's slot count, S3's pause of the running job when the chat is admitted, re-reads from preemption or a dropped idle slot (S1-S4), "kvpool full" errors, lowest available RAM. It also changes speed settings, so read it as a package. |
 | A7 (if A2 says so) | stack | `test-config-stack.json` plus `--add-args "--prompt-cache 3"`, `STRATA_SLOT_CKPT_MOVE=1`, `STRATA_RECURRENT_ACCOUNT=1` | A2 | Do the existing settings bound the slot chains? If yes, confirm once on base |
 | A3b (if A3 wins) | base | `--add-args "--prefill 4096"` | A3 | Is it the reservation, and not the Linux page cache, that removed the reads? |
 
-A1-A3 are the minimum: three loads. A4-A6 are one load each and wait for their branch's review. A7 and A3b run only on the
+A1-A3 are the minimum: three loads. A4-A6 are one load each; their branches were read in depth (architecture review,
+"Revision 4: the three upstream changes"). A7 and A3b run only on the
 condition given. The last run is the winner under your phase-3 conditions (the VM running), one load.
 
 **Why three and not ten.** Revision 3 had six prompt-path loads with `ab_engine.py` and four parking loads with a separate
@@ -238,7 +239,14 @@ Decide:
 3. **A3 against A1.** Worth keeping if S0's cold 16K TTFT and S2's 42K TTFT come closer to the report's 4096 numbers than to
    2048's, file reads stay near A1's, the lowest available RAM is not lower than A1's, and decode (S0c/S5 tok/s) is within 3%.
    The reservation line says how many experts it pushed out of the RAM copy: those are decode's file reads.
-4. **A4-A6:** the decision rules are with each arm's review in the architecture review.
+4. **A4.** Keep it if S2's longest gap and gaps over 1 s fall, and the 42K document's TTFT rises by less than the report's
+   `--prefill 1024` run did (48 s against 36-37 s), since that setting is the alternative.
+5. **A5.** If the lowest available RAM rises by about the pinned saving (0.37 GiB after the 42K document) with nothing else
+   changed, write the three fixes the architecture review lists (budget, per-session growth, refuse instead of stop) as one
+   experimental branch on top of it. If not, drop it.
+6. **A6.** Compare pinned K/V, the expert cache and S3's pause with A1, and count the re-reads it adds. If it removes the
+   extra session's cost without more re-reads than A1, it is the candidate for problems 5 and 6 together, and our own
+   "slot 0 is the main session" is not written.
 
 ## What is still missing
 

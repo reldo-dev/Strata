@@ -433,6 +433,67 @@ The four experimental branches:
   - Patches 2 and 3 merge cleanly with all of them.
 - If one of those pull requests reaches `main`, the foundation moves (validation plan, "The foundation") and patches 1 and 4 are rebased by hand.
 
+### Revision 4: the three upstream changes for streamed host K/V and latency
+
+Read in depth for the reference configuration (`--batch 2`, k8v4, `--kv-resident 16384`, native GGUF, one RTX 4060, Ubuntu as
+the target). Everything here is **static**: the branches build and pass the CPU tests (cloud results, E11 and E12), but none
+ran on a GPU. Each is its own branch on `3c18849`, never combined.
+
+**#8712's lazy host K/V (`exp/kv-host-lazy`; `STRATA_KV_HOST_LAZY=1`).** Taken from #8860 (#8712 has no pull request ref of
+its own): `b22f6e04e`, `b7a2c9e1d` and the lazy-K/V part of `93dfe2cd6`, cherry-picked with `-x`; the other #8712 topics
+(`STRATA_KV_STREAM_FAST`, `STRATA_ROPE_TABLE_SKIP`, `STRATA_GDN_TC_ANY_SMS`) left out.
+- What it does: each streamed state's host copy is reserved whole with an anonymous `mmap` and pinned with
+  `cudaHostRegister` in steps of 8,192 cells as requests grow (first pin 16,384). The base address never moves. This is the
+  "reserve once, pin as it grows, never move the base" design of problem 6, already written.
+- Gates: Linux only (it says so and is ignored elsewhere); streamed K/V; k8v4 works.
+- In this configuration: one global high-water mark for every session, and no shrink while batch slots exist. The three
+  sessions pin 0.37 GiB at start, 0.56 GiB after the 16K and 19K conversations, 1.12 GiB once the 42K document is read, and
+  1.49 GiB (today's figure) after any request past about 57K tokens, until a restart.
+- **The RAM copy of experts eats the saving** (static, checked in this review): the copy is sized at start as available RAM
+  minus the 7 GiB headroom (`expert_source.cpp:4255`). Today the full host K/V is already pinned then. With lazy K/V only
+  0.37 GiB is, so the copy grows by up to 1.12 GiB, and the K/V's later growth comes out of the headroom. After the 42K
+  document that is about 0.75 GiB **more** pinned than today, not less. A fair test fixes the expert budget
+  (`--resident-budget-gib`) at the unmodified engine's value.
+- A growth that fails under RAM pressure **stops the engine** ("ERR the K/V cannot grow …", then exit), except on the swap
+  path.
+- Parking, snapshots, checkpoints and spill are unchanged: they hold GDN state and token-sized images, not the host copy.
+- Verdict: **partly replaces our problem-6 design.** Three changes would make it fit this computer, each small: count the
+  reserved-but-unpinned bytes in the expert budget, grow each session to its own conversation instead of the global maximum,
+  and refuse the request instead of stopping the engine when a growth fails. Write them only if arm A5 shows the pinned
+  saving is worth it.
+
+**#8908 `--kv-pool` (`exp/kv-pool`, the pull request unchanged; `STRATA_KV_POOL=1`).**
+- What it does: one shared resident VRAM K/V window per attention layer for all sessions; host K/V in 2,048-token slabs from
+  one shared token budget, allocated on demand; GDN state and `idx_pooled` in CUDA VMM ranges mapped on demand; ownership of a
+  conversation moves between the main session and a slot **without a copy**; lean slot sessions; preemption when the budget
+  is short. About 4,500 lines, no tests.
+- Gates: `--serve`, one GPU, `--kv-resident` above 0 and below `--max-context`, CUDA VMM (not checked on the RTX 4060
+  Laptop; the engine falls back with a warning), not fp8, no `--kv-grow`. k8v4 works. On Windows it also turns on a parallel
+  preset and `STRATA_BATCH_SIDE_MIXER=1`; on Linux that preset is already the default.
+- In this configuration: total pinned host K/V is at most the budget, 0.50 GiB by default (one 64K context for all owners)
+  instead of 1.49 GiB. That default is tight for the workload: a 42K and a 19K conversation take 31 of 32 slabs, so the next
+  slab preempts a slot. `--kv-pool-tokens 131072` (1.0 GiB) leaves room. Slot sessions drop from 0.29 GiB of VRAM each to
+  about 1 MiB, and 228 MiB goes to the VMM budget: about +0.5 GiB for the expert cache (estimate). The three owners share one
+  16K resident window.
+- Parking works. The earlier note's "direct K/V copy is not supported on pooled states" cannot be reached on one GPU. Prompt
+  re-reads still happen: a restore that does not fit the free budget, an idle slot reclaimed for budget (dropped **without**
+  parking), and a preempted slot. A failed slab allocation is handled like a full budget; the engine does not exit.
+- With the pool on it also changes speed settings (the solo prompt-lookup limit, PCIe sharing under `--batch`, a shared
+  resolve). So an arm measures the pool as a package, not memory alone.
+- Verdict: **partly replaces problems 5 and 6** at once. The zero-copy move between the main session and a slot is the copy
+  that paused a running job for about 2 s in the report's S3. Its cost is its size, its preemption and drop rules, and the
+  bundled speed changes.
+
+**#9041 `STRATA_BATCH_ITL_TARGET_MS` (`exp/batch-itl-target`, the pull request unchanged).**
+- What it does: while a slot decodes, each piece of a long prompt read, and the loan of cache slots for it, is capped to
+  about T ms at the read's measured rate. The floor is the expert stream floor: 1,024 tokens with `--batch 2`, so any small T
+  gives about 1,024-token pieces. Once capped, the read keeps the smaller pieces to its end.
+- Reached on this configuration; nothing changes when unset (static).
+- Expected (static): in S2 (a chat beside the 42K read) shorter gaps and a flat or better chat rate, and a slower document,
+  close to the report's `--prefill 1024` run. No effect in S3: nothing decodes during that read. It does not change the large
+  reads of a solo prompt, so it does not replace patch 3 or a `--prefill` setting, and it merges cleanly with both.
+- Verdict: **partly replaces problem 7** (it is the capped-piece rule, not mixed batching). Does not replace problem 1.
+
 ## What not to build
 
 - **A new inference engine.** No candidate covers GDN-hybrid MoE with CPU/GPU expert splitting on consumer cards better than
