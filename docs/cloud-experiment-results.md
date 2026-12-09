@@ -27,7 +27,7 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E6 | Wrapped-CUDA policy tests on a CPU (revision 2) | `expert_source.cpp` and friends, through stub CUDA headers | `split_lend_complement_test` PASS at `3c18849` and with patch 3; `single_lend_complement_test` PASS | Real run, CPU |
 | E7 | Patches 3 and 4 against the CPU preset (revision 2) | each branch, and all four patches together | 208/208 per branch; 214/214 for the four together; 3 skipped each time | Real run, CPU |
 | E8 | Host syntax check of `generate.cpp` (revision 2) | `generate.cpp` at `3c18849` and with patches 1-4 | Passes with stub CUDA headers and the q4_lite defines. Not a compile. | Real run, CPU |
-| E9 | Patch application from the base commit (revision 2) | the commands in the validation plan, R1 | See the section | Real run, fresh clone |
+| E9 | Patch application from the base commit (revision 2) | the commands in the validation plan, R1 | All four apply to `3c18849` in a fresh clone; `git am` and cherry-pick give the same tree | Real run, fresh clone |
 
 ## E0. The CPU test preset
 
@@ -356,7 +356,18 @@ real compile of these hunks is plan R1.
 Revision 1's plan ran `git am docs/experimental-patches/…` after switching to `3c18849`. That cannot work: the patch files are on
 the docs branch, not on the base. The revised plan (R1) takes them out with `git archive` before switching.
 
-<!-- E9-RESULT -->
+Tested on 2026-12-09 against the pushed fork, in a fresh blob-less clone (`git clone --filter=blob:none
+https://github.com/reldo-dev/Strata`), with the plan's commands as written:
+- `git fetch origin claude/local-inference-runtime-0euzj5`, `git archive FETCH_HEAD docs/experimental-patches
+  docs/cloud-experiments | tar -x`, `git switch -c exp/validate 3c18849…`, `git am --keep-non-patch …/000*.patch`: the four
+  patches applied in order with no conflict, titles kept as `[Engine] …`.
+- The cherry-pick route (`git fetch` of the four `exp/` branches, `git cherry-pick 516000a8f 10aa9ce0c 1694563e0 d2b2cb2f2`):
+  the same tree, `a167601ae9aed82711a1b9e41bac7be37adc3c1a`. That is the tree E7 ran (214 tests, 0 failed).
+- The three tools ran from the extracted folder with `python3 -I`: `mem_guard.py --selftest`, `safe_test_config.py --selftest`
+  and `tier_reads.py --selftest` PASS; `cpustub/tools/syntax_check_generate.sh` on the patched tree passes.
+
+A first attempt with `git am -k` also applied cleanly, but `-k` keeps `[PATCH]` in each title as well; the plan uses
+`--keep-non-patch`. Not tested: PowerShell's `Get-ChildItem` form, and Windows `tar` (both ship with Windows 10 and later).
 
 ## Patch 3: one-GPU lend reservation (revision 2)
 

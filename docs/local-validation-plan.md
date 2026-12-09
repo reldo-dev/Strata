@@ -147,12 +147,13 @@ git fetch origin claude/local-inference-runtime-0euzj5
 mkdir -p ../strata-exp-files
 git archive FETCH_HEAD docs/experimental-patches docs/cloud-experiments | tar -x -C ../strata-exp-files
 git switch -c exp/validate 3c18849d1ec6a9d737c05a691b0f339f502da6e5
-git am -k ../strata-exp-files/docs/experimental-patches/000*.patch
+git am --keep-non-patch ../strata-exp-files/docs/experimental-patches/000*.patch
 git log --oneline -5        # four "[Engine] …" commits on top of 3c18849d1
+git rev-parse HEAD^{tree}   # a167601ae9aed82711a1b9e41bac7be37adc3c1a, the tree tested in the cloud
 TOOLS=$(cd ../strata-exp-files/docs/cloud-experiments && pwd)
 ```
 
-In PowerShell, expand the file list yourself: `git am -k (Get-ChildItem ..\strata-exp-files\docs\experimental-patches\000*.patch)`.
+In PowerShell, expand the file list yourself: `git am --keep-non-patch (Get-ChildItem ..\strata-exp-files\docs\experimental-patches\000*.patch)`.
 
 The same four commits, as branches, if you prefer cherry-picking:
 
