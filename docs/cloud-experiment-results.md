@@ -35,7 +35,7 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E15 | #8908 under failure injection, random sequences and sanitizers (revision 5) | `KvPoolManager` with a fake CUDA driver; the branch's `server.py` with a fake engine | 428 injected failures all roll back; ASan and UBSan clean; 10 server findings shown by tests. A larger pool gives a smaller VMM budget; a restart during a pool wait desynchronises the server. | Real run, CPU |
 | E16 | #8908's request isolation, fixed on a separate branch (revision 6) | `exp/kv-pool-fix`'s `server.py` against the fake pooled engine | The pull request's server gave one request's tokens to another after a restart during a pool wait, and inside a reply under random restarts. Fixed: 42 tests pass (3 known non-isolation findings stay marked), 200 random restart sequences and 300 random load sequences clean, the 14 batch-server test files 186/186 | Real run, CPU, fake engine |
 | E17 | Pool exhaustion without ending the engine (revision 6) | every `--kv-pool` failure path in `generate.cpp`; `KvPoolManager` tests | One path ended the engine (a session restore the pool cannot hold, `--batch 0` only); fixed to refuse. Preemption's shortfall after an allocation failure fixed. Tests 150 seeds, ASan and UBSan clean; the engine compiles, not run on a GPU | Real run, CPU; compile only |
-| E18 | The runner checks the driver's arguments, and a baseline-only mode (revision 6) | `validate_local.py` with the mock engine | A wrong option and a usage error stop the run before any model loads; `--baseline` then `--resume` runs A1 alone, then the rest | Real run, CPU, mock engine |
+| E18 | The runner checks the driver's arguments, and a baseline-only mode (revision 6) | `validate_local.py` with the mock engine; the bundle rebuilt with six engines | A wrong option and a usage error stop the run before any model loads; `--baseline` then `--resume` runs A1 alone, then the rest; the six-engine bundle fetched from GitHub passes every check this container can pass | Real run, CPU, mock engine |
 | E10 | An unmodified and an experimental build from one commit (revision 3) | `build_pair.py` on `3c18849` and `exp/stack-3c18849` | Same settings, both build; the conversation cache test passes 14,408 checks unmodified and 14,422 with the patches | Real run, CPU |
 
 ## E0. The CPU test preset
@@ -688,6 +688,18 @@ first. `validate_local.py --selftest`, against the server's mock engine:
 
 The check costs about 3 s per driver line, plus the driver's own run against the mock engine (at most 90 s). Real run, CPU,
 mock engine. `conctest2.py` itself is not in the repository, so its own options are checked only on the laptop.
+
+**The bundle, revision 6.** `build_pair.py` was run again with a sixth engine, `kvpoolfix` (`exp/kv-pool-fix` at `864f933`).
+- The other five were reused byte for byte: the same SHA-256s as in E14.
+- `settings_match` is true, and every worktree is clean.
+- `kvpoolfix` needs the same symbol versions as the others (at most `GLIBC_2.38`, `GLIBCXX_3.4.32`) and prints `q4_lite`.
+- The archive is now 76 MiB, on `exp/validation-bundle` at `14afa81`.
+
+Then the laptop path was repeated here:
+- `fetch_bundle.sh` from GitHub into an empty folder: every checksum matched, the CUDA libraries included, and all six
+  engines ran `--geometry`.
+- `run_validation.sh --check` from that copy: all six engines' checks and the driver check passed.
+- It refused to start only for the reasons this container gives: no GPU, no model file, a small disk.
 
 ## Patch 3: one-GPU lend reservation (revision 2)
 
