@@ -185,8 +185,9 @@ void publication_allocation_failures() {
             check(cache.index_of(serials[i]) == i - 1, "successful replacement keeps unrelated entries in order");
     }
     {
-        // Ordinary put keeps the baseline order: drop superseded, then refuse
-        // before queue insertion when a pinned entry leaves too little room.
+        // Ordinary put refuses BEFORE dropping the superseded entry when a pinned
+        // entry leaves too little room (room_after_superseded): the older copy of
+        // the conversation stays for its next turn, and the refusal allocates nothing.
         ConversationCheckpoint checkpoint;
         checkpoint.ids = {10, 11}; checkpoint.gdn = {1, 2, 3};
         auto old = image({10, 11, 12});
@@ -223,12 +224,14 @@ void publication_allocation_failures() {
         try { accepted = cache.put(std::move(replacement)); }
         catch (const std::bad_alloc&) { threw = true; }
         fail_after = -1; count_allocations = false;
-        check(!threw && !accepted && allocation_count == 0 && cache.size() == seed_count - 1 &&
-              cache.find(serials.front()) == nullptr && cache.bytes() == before_bytes - old_bytes &&
-              cache.superseded() == 1 && cache.evictions() == 0 && replacement.bytes() == replacement_bytes,
-              "ordinary refusal drops the superseded entry before refusing without queue allocations");
-        for (size_t i = 1; i < serials.size(); ++i)
-            check(cache.index_of(serials[i]) == i - 1, "ordinary refusal preserves the other serials in order");
+        check(!threw && !accepted && allocation_count == 0 && cache.size() == seed_count &&
+              cache.find(serials.front()) != nullptr && cache.bytes() == before_bytes &&
+              cache.superseded() == 0 && cache.evictions() == 0 && replacement.bytes() == replacement_bytes,
+              "ordinary refusal keeps the superseded entry and allocates nothing");
+        for (size_t i = 0; i < serials.size(); ++i)
+            check(cache.index_of(serials[i]) == i, "ordinary refusal preserves every serial in order");
+        check(cache.best(std::vector<int32_t>{10, 11, 20, 90}, {}, true).tokens == 2,
+              "after a refused park the older copy still gives the next turn its shared prefix");
         (void) cache.take(cache.index_of(serials.back()));
         check(cache.can_fit(replacement_bytes) && cache.put(std::move(replacement)),
               "ordinary replacement can be retried after the pinned entry is taken");
