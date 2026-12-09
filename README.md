@@ -1,9 +1,17 @@
 # Validation bundle (experimental engines, not for production)
 
-Five `strata` engines for the local validation plan (`docs/local-validation-plan.md` on branch
-`claude/local-inference-runtime-0euzj5`, revision 5): `base` (upstream `3c18849`, unmodified), `stack`, `itl`, `kvlazy` and
-`kvpool` (the four `exp/*` branches). They were built in one `build_pair.py` run with the release settings, SM 8.9
-(`89-real`), CUDA 12.9 and q4_lite, on Ubuntu 24.04.5 with g++ 13.3.
+Six `strata` engines for the local validation plan (`docs/local-validation-plan.md` on branch
+`claude/local-inference-runtime-0euzj5`, revision 6). They were built in one `build_pair.py` run with the release
+settings, SM 8.9 (`89-real`), CUDA 12.9 and q4_lite, on Ubuntu 24.04.5 with g++ 13.3.
+
+| Engine | Commit | What it is |
+|---|---|---|
+| `base` | `3c18849` | upstream, unmodified |
+| `stack` | `711ee52` | `exp/stack-3c18849` |
+| `itl` | `b2a2ce7` | `exp/batch-itl-target` (upstream #9041) |
+| `kvlazy` | `f6759b2` | `exp/kv-host-lazy` (upstream #8712) |
+| `kvpool` | `33063c7` | `exp/kv-pool`: upstream #8908 as it is. Its server can give one request's tokens to another; arm A6-orig only |
+| `kvpoolfix` | `864f933` | `exp/kv-pool-fix`: #8908 with the request-isolation and exhaustion fixes; arm A6 |
 
 - `strata-validation-3c18849-engines.tar.xz`: the engines, the server of each build's commit, the tools and the plan file.
 - `runtime-lock.txt`: the 9 conda-forge packages of the CUDA runtime (libcudart, libcublas, libcublasLt 12.9), with MD5s.
@@ -17,8 +25,10 @@ Use on Ubuntu 24.04 with an NVIDIA driver 525.60.13 or newer (575.51.03 or newer
 
 ```sh
 sh fetch_bundle.sh
-sh ~/strata-validation/strata-validation-3c18849/tools/run_validation.sh PROD_CONFIG.json conctest2.py --check
-sh ~/strata-validation/strata-validation-3c18849/tools/run_validation.sh PROD_CONFIG.json conctest2.py
+T=~/strata-validation/strata-validation-3c18849/tools
+sh $T/run_validation.sh PROD_CONFIG.json conctest2.py --check      # checks; conctest2.py's arguments against the mock engine
+sh $T/run_validation.sh PROD_CONFIG.json conctest2.py --baseline   # A1 only
+sh $T/run_validation.sh PROD_CONFIG.json conctest2.py --resume     # A2-A6
 ```
 
 Nothing here is merged or meant for upstream.
