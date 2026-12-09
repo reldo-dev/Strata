@@ -2,6 +2,8 @@
 
 Date: 2026-12-09. Strata commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5`.
 
+Revision 2 (same day) adds the outside simulators and load tools, and a CPU harness for the wrapped-CUDA policy tests.
+
 The brief asks: for each kind of test, should we reuse a tool unchanged, write an adapter, extend an existing suite, or build
 something new? And prefer testing the real production code over re-implementing its logic in a simulator.
 
@@ -47,7 +49,7 @@ Five tests build and pass on the CPU, but are registered only inside the CUDA/HI
 
 So `cpu-check` never runs them. Two of them, `ple_residency_test` and `auto_cache_test`, cover problems 1 and 8.
 **Patch 2** ([experimental-patches/0002-…](experimental-patches/0002-Engine-cpu-check-register-five-host-only-policy-test.patch))
-registers them in CPU-only builds. [ran] 5/5 pass in 1.35 s. Not checked: a GPU configure for duplicate targets (plan G0).
+registers them in CPU-only builds. [ran] 5/5 pass in 1.35 s. Not checked: a GPU configure for duplicate targets (plan R1).
 
 ### The server and its fake engine
 
@@ -81,7 +83,7 @@ fault.
 
 That copy can drift from the engine. It is the one place where Strata tests a re-implementation instead of the production code.
 
-Both tools are blocked on the same input: no trace exists in the repository (plan G1).
+Both tools are blocked on the same input: no trace exists in the repository (plan R5).
 
 ## 2. Decision per test need
 
@@ -108,10 +110,66 @@ Both tools are blocked on the same input: no trace exists in the repository (pla
 5. **Do not adopt an outside simulator for these questions** (section 4). Use outside load tools only where they drive a real
    server.
 
-<!-- SIMULATORS-TESTING -->
+## Outside simulators, load tools and traces
+
+Checked on 2026-12-09, from shallow clones at the commits below. The question: could an
+outside tool answer Strata's questions better than Strata's own CPU tests and benchmark tools?
+
+| Tool | Commit | License | What ran here | Fits Strata? |
+|---|---|---|---|---|
+| Vidur (`microsoft/vidur`) | `abae7f63` | MIT | [ran] on the CPU with its bundled A100 / Llama-3-8B profile: 128 requests simulated in about 1 s after 17 min of model training | No. Dense models only: no MoE, no host RAM tier, no recurrent layers. |
+| Frontier (`NetX-lab/Frontier`) | `db5a85b6` | MIT | not run | The closest datacenter model: MoE and GDN layers, Qwen3-Next profiles. No consumer GPU, no experts computed on the CPU. |
+| LLMServingSim (`casys-kaist/LLMServingSim`) | `d6f3a690` | MIT | not run (needs Docker and an ASTRA-Sim build) | MoE routing and a CPU prefix-cache tier, but no experts computed on the CPU. Profiles for RTX 4090 (Llama only) and RTX PRO 6000. |
+| BLIS (`inference-sim/inference-sim`) | `55e9ee11` | Apache-2.0 | built; running it was denied in this session | Datacenter GPUs only. |
+| llm-d-inference-sim | `f2847575` | Apache-2.0 | [ran] as a fake vLLM server | A mock for testing a load pipeline without a GPU. Its latency formula is not Strata's. |
+| aiperf 0.14.0 (`ai-dynamo/aiperf`) | `87293a55` | Apache-2.0 | [ran] against the mock: a synthetic load and a Mooncake trace replay. No torch needed. | Yes, as a load client for a real Strata server. Needs the model's own tokenizer on disk, and `--use-server-token-count`. |
+| GuideLLM | `0cb73f86` | Apache-2.0 | not installed: torch is a hard dependency | Maybe, with a CPU torch. |
+
+What none of them model: MoE experts computed on the CPU from host RAM beside a consumer GPU, with an adaptive VRAM expert
+cache. Using one would need a new execution-time model and new profiles measured on Strata's hardware. That is a new simulator,
+not reuse. The architecture review's "do not build a simulator" stands.
+
+**Real workload traces** that a load client could replay against a real Strata server:
+- Alibaba Bailian usage traces (`alibaba-edu/qwen-bailian-usagetraces-anon`, Apache-2.0): sessions, turns and 16-token prefix
+  hashes from a Qwen serving cluster. The best match for chat and agent use. aiperf has a loader.
+- Mooncake FAST'25 (`kvcache-ai/Mooncake`): prefix hashes, no sessions.
+- BurstGPT v2 (sessions, no hashes), Azure LLM 2023/2024 (neither), the GitHub Copilot coding-agent traces 2026 (sessions and
+  cached-token counts), ServeGen conversations.
+
+**Real routing traces.** The only verified per-token expert traces for one of Strata's model families are for
+Qwen3.8-Flash-Next (`IvanPanzera/fnmr-qwen3.8-flash-next`, `6f51254e`). Limits: an IQ3_S quant, speculative decoding during
+capture, synthetic Italian prompts, context up to 2,048, and a license header that names other projects. None was verified for
+Qwen3.6 or Qwen4-35B-A3B. Strata's own expert profile stores ranks only, so plan R5 (one `--dump-routing` capture) is still the
+way to get a trace of the user's own workload.
+
+**What Strata's server lacks for these tools** (static reading of `terminal/serve/`): no `/v1/completions` route, and no
+`ignore_eos` or `min_tokens` on the chat path, so a fixed output length does not hold. Score with the server's own token counts.
+
+## A CPU harness for the wrapped-CUDA policy tests (revision 2)
+
+Some of the engine's most useful policy tests are registered only in GPU builds, although they run on a CPU: they wrap the
+device calls at the link (`-Wl,--wrap=cudaMalloc` and so on). `split_lend_complement_test` is one. Without a CUDA toolkit they
+cannot be built, because `expert_source.cpp` includes `cuda_runtime.h`.
+
+[ran] `docs/cloud-experiments/cpustub/` makes them run on any Linux PC with g++:
+- `stub/cuda_runtime.h`, `cuda.h`, `cuda_fp16.h`: host-only declarations of the CUDA calls these files use.
+- `stub/cuda_stub.cpp`: plain-memory definitions (malloc, memcpy).
+- `tools/run_stub_test.sh ENGINE_DIR TEST_CPP OUT_DIR`: compiles the real `expert_source.cpp`, `expert_cache.cpp` and their
+  dependencies against the stubs, links the test with the same `--wrap` flags CMake uses, and runs it.
+- `tools/syntax_check_generate.sh ENGINE_DIR`: `g++ -fsyntax-only` of `generate.cpp` with the q4_lite and CUDA defines. It
+  catches wrong names and types in host code. It does not compile device code, link or run anything.
+
+Results on 2026-12-09:
+- `split_lend_complement_test` at `3c18849`, unchanged: PASS.
+- `single_lend_complement_test` (patch 3): PASS. `split_lend_complement_test` with patch 3 applied: PASS.
+- `generate.cpp` at `3c18849` and with patches 1-4 applied: syntax check passed.
+
+Limits: the stubs are not CUDA. A test that depends on device behaviour (streams overlapping, pinned memory, errors from the
+driver) is not covered. The link ignores unresolved symbols, so a test that reaches an unstubbed call crashes rather than fails
+to link. Use it to run the existing wrapped tests and to check host code before a real GPU build, not instead of one.
 
 ## 5. Not verified
 
-- A GPU configure with patch 2 (plan G0).
+- A GPU configure with patch 2 (plan R1).
 - Windows and macOS runs of `cpu-check`. The cloud run was Linux only.
 - vLLM's and SGLang's own CPU tests: not run (torch blocked; the SGLang command was denied).

@@ -19,8 +19,33 @@ How this was checked:
 A claim marked **(static)** comes from reading code. It was not run. A number with a machine next to it was measured on that
 machine by the doc named. None was measured for this review.
 
-**Missing input.** The brief mentions attached benchmark reports and a system handoff. Neither arrived. The reference computer's
-hardware is therefore unknown, and the priorities below follow the measurements in the repository, not that computer.
+**Revision 2 (same day).** The reference computer's measurements arrived after revision 1. They change the priorities: see the
+next section. The problem sections keep revision 1's text and add a "Revision 2" paragraph where the new work changed the
+answer. One revision-1 claim was wrong and is corrected in problem 5.
+
+## Revision 2: priorities for the reference computer
+
+The computer: RTX 4060 Laptop (Ada, SM 8.9, 8 GB VRAM), i9-13950HX, 32 GB DDR5. Native GGUF Qwen4-35B-A3B GSQ-RCO IQ3_XXS on
+production engine 0.1.76 (program `strata`, q4_lite geometry). Two 64K K8V4 slots, 768 MiB conversation cache, 16 GiB spill
+budget, 7 GiB resident headroom. Measured there, by the owner:
+- Automatic prefill chose 5,888 tokens and produced 85 GB of logical expert-file reads. `--prefill 2048` gave 5.6-6.8 GB.
+  `--prefill 1024` gave none beyond start-up.
+- Two-slot parking kept about 1.95 GB of recurrent-state blocks.
+- A full-stack test was stopped while parking a 658 MB snapshot, with 2.93 GB of RAM available.
+
+Production 0.1.76 against `3c18849`: the lend region, RAM budget, prompt planner and conversation cache are the same code. The
+one engine difference that matters here is an out-of-memory retry for speculative verify windows that production lacks
+(details in the [validation plan](local-validation-plan.md#production-0176-against-the-source-used-here)).
+
+| Priority | Item | State after revision 2 | Next step |
+|---|---|---|---|
+| 1 | File reads during prompts (problem 1) | Patch 3: one-GPU lend reservation, opt-in, CPU-tested; its `generate.cpp` hunk uncompiled by nvcc. A settings-only fix (`--prefill 2048` or `1024`) may be enough. | Plan R0 (logs), R3 (6 loads) |
+| 2 | Recurrent-state copies and the RAM floor (problem 3) | Traced: the retention settings do not bound every copy. Patch 4 prints who holds them. | Plan R4 (3 loads) |
+| 3 | Solo session reuse (problem 5) | The smallest feasible version is designed, not written. Revision 1's "the main session sits unused" was wrong. | After R5's one-slot cost, if the loss is real on this card |
+| 4 | Elastic host K/V (problem 6) | The idea fits streamed host K/V; q4lite's code does not. A pure growth rule exists in draft. | Only if the user runs `--kv-resident`; first check that |
+| 5 | Outside implementations | No better prefill planner found. Basalt's elastic slot K/V is the one reusable lead. | See the [reuse matrix](ecosystem-reuse-matrix.md#6-challenge-does-a-better-implementation-already-exist) |
+
+Dropped for now, as asked: the 2048 MiB cache-budget cliff, 256K contexts, four slots, an 8192 MiB RAM conversation cache.
 
 ## The five steps
 
@@ -81,6 +106,31 @@ trade-off between prompt speed and decode speed, and a box with plenty of RAM ga
 acts when there are stage lend regions, which means a split. Then A/B it on a box with 32 GB or less, with the knobs separated.
 No new planner.
 
+**Revision 2.** Patch 3 (`exp/single-gpu-lend-reserve`, `docs/experimental-patches/0003-…`) is the opt-in:
+- `STRATA_SINGLE_LEND_RESERVE` unset, `0`, `off` or not understood: nothing runs; the copy is the release's.
+- `full` or `1`..`100`: that share of the lend region, highest slot first, is reserved before the ranked complement. The lend
+  loop that already exists then fills it.
+- A dry pass counts the ranked experts the reservation pushes out of the RAM copy, and the log line names them with their GiB.
+  Decode reads those from the file instead: that is the decode cost #7089 measured on splits.
+- A layer split is untouched.
+- `generate.cpp`: with the opt-in set, the #467 soft fallback passes the lend region instead of `-1`, so the reservation reaches
+  that path too. **Uncompiled by nvcc** (a host `g++ -fsyntax-only` with stub CUDA headers passes).
+- Tests: `single_lend_complement_test` (8 cases: off is byte-identical for 7 spellings, full, 50%, free when it fits, capped by
+  the budget, no profile, a split ignores it, the parser) and the existing `split_lend_complement_test`, both PASS on a CPU
+  through a stub-header harness ([testing review](testing-infrastructure-review.md#a-cpu-harness-for-the-wrapped-cuda-policy-tests-revision-2)).
+  Not built with nvcc, not run on a GPU, no speed measured.
+
+Two more facts from reading the code, both unconfirmed until plan R0:
+- The lend region's size is fixed at start from the prompt chunk (`plan_lend(chunk)`, `generate.cpp:12736-12758`). A bigger
+  chunk borrows more cache slots. That fits the owner's numbers: 5,888 → 85 GB, 2,048 → about 6 GB, 1,024 → none.
+- An automatic chunk passes through the small-card prompt rule, which can switch to unfused experts and a layer-major walk
+  (`generate.cpp:13389-13436`). An explicit `--prefill 2048` never does. So the auto and 2048 runs may differ in prompt path as
+  well as chunk size.
+
+So the cheapest fix may be a setting: an explicit `--prefill 2048` or `1024`. Plan R3 measures its prompt-speed cost against the
+reservation's decode cost. No outside engine sizes its prompt chunk from RAM or drive speed; see the
+[reuse matrix, section 6](ecosystem-reuse-matrix.md#6-challenge-does-a-better-implementation-already-exist).
+
 **External.**
 - SGLang's cgroup-aware host headroom (`python/sglang/srt/mem_cache/host_memory.py:47-219`) is the best model for reading free
   RAM.
@@ -136,8 +186,45 @@ All of it is tested on the CPU.
 states in int8 (`mamba_checkpoint_pool.py`). Both are worth knowing. Neither is needed until a measurement on current hardware
 shows the defaults costing time.
 
-**Recommendation.** Measure `--prompt-cache-tail` and `STRATA_CACHE_MESSAGE_BOUNDARY` on the reference computer (plan G3). Turn
-on whichever removes the re-read. No new code.
+**Recommendation (revision 1).** Measure `--prompt-cache-tail` and `STRATA_CACHE_MESSAGE_BOUNDARY`. Turn on whichever removes the
+re-read. No new code.
+
+**Revision 2: who owns the copies, and do the settings bound them? (static, unconfirmed)**
+
+One q4_lite checkpoint is about 66.18 MB: 30 GDN layers × (128·32·128 + 8192·3) × 4 bytes = 65,863,680 bytes, plus 294,912 bytes
+of PLE history and 20,520 of indexer state (`conversation_state.cpp:128-150`, `session.cpp:41-44`). The same formula gives the
+"~118 MB" the help text states, which is the Qwen3.8-Flash-Next figure. The owner's 1.95 GB is about 30 checkpoints. The 768 MiB
+budget holds about 12. So at least about 1.15 GB sat outside `--conversation-cache-mib`.
+
+| Holder | Bounded by | Charged to the cache budget? |
+|---|---|---|
+| Main chain `checks` (`generate.cpp:14745`) | `--prompt-cache` count only | No |
+| Each slot's chain `sl.checks` (`generate.cpp:17799`): an admission **copies** every checkpoint that prefixes the conversation (#6533, `generate.cpp:25336-25349`) | nothing of its own; freed at the next admission into that slot | No |
+| Parked images (live state + a copy of the chain) | `--conversation-cache-mib`, `-slots` | Yes |
+| Checkpoint pool | `STRATA_CKPT_POOL` (2 at 768 MiB) | Yes, as idle bytes |
+| Images evicted to the SSD writer | held until `take_done()`, once per request (`generate.cpp:20997`) | No |
+| Opt-in staging (`STRATA_CKPT_ASYNC`, `STRATA_CKPT_VRAM_SLOTS`) | never freed | No |
+
+One mix that fits 30 checkpoints: main chain 6, each slot chain 6 (two slots), pool 2, one 658 MB image in the cache (live state
+plus 4 checkpoints), and the other slot's image evicted and still held by the writer. The main and slot chains alone (about
+1.19 GB) are more than the whole budget.
+
+The RAM floor: `--conversation-cache-min-free-mib` defaults to 2560 MiB (2.68 GB). The park gate admits a park when available RAM
+minus the floor covers it (`generate.cpp:15316-15388`), so **2.93 GB available is a state the engine's gate allows**. Whatever
+stopped the test used a higher threshold than the engine. The gate also reserves nothing for the copies made after it in the
+same request (the slot checkpoint copies, up to about 0.40 GB; copy-back; new prompt checkpoints; writer-held images), so RAM
+can fall below the floor.
+
+**Patch 4** (`exp/recurrent-state-accounting`, opt-in `STRATA_RECURRENT_ACCOUNT=1`) adds `checkpoint_chain_bytes`,
+`recurrent_state_bytes`, `ConversationCache::recurrent_bytes` and a `RecurrentStateAccount` line, CPU-tested
+(`conversation_cache_test`, 12 new checks). The `generate.cpp` hunk prints the line at each request's start and after each batch
+admission; it is **uncompiled by nvcc**. No behaviour changes.
+
+Smallest next changes, in order, none written: free writer-held images right after `put()` and `park_slot` (one or two lines);
+an opt-in `max_keep` for the #6533 slot copy (header rule, CPU-testable); a floor check before the copies after the gate. The
+structural fix is to share checkpoint payloads by reference instead of copying them. That touches save, the pool and
+split/merge, so it is not small. Settings to try first, in plan R4: `--prompt-cache 3`, `STRATA_SLOT_CKPT_MOVE=1`, and a floor
+above the harness's abort level.
 
 ### 4. Lower-copy conversation parking
 
@@ -177,16 +264,31 @@ costs only matter past about 262K tokens with branching. **Do not build copy-on-
   (`docs/bench-results/2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/README.md:83-90`).
 
 **Cause (static).** The main session is allocated at `generate.cpp:8389`. Each of the N slot sessions is allocated for the full
-`--max-context` at `generate.cpp:8737-8748`. That is N+1 sessions, and while every request runs in a slot, the main session sits
-unused. Moving a request between the main session and a slot copies its whole K/V: 0.3 s at 178K tokens on 2× RTX 3090, as a
-comment at `server.py:2216-2219` records.
+`--max-context` at `generate.cpp:8737-8748`. That is N+1 sessions. Moving a request between the main session and a slot copies
+its whole K/V: 0.3 s at 178K tokens on 2× RTX 3090, as a comment at `server.py:2216-2219` records.
+
+**Correction (revision 2).** Revision 1 said the main session "sits unused" while every request runs in a slot. That is wrong.
+Every batch admission reads its prompt and first token into the main session `ss`, then copies the state into the slot
+(`generate.cpp:1043-1046`, `25210-25219`), and slots decode between that admission's prompt chunks. `ss` is also bound at start
+to the solo verifier, the prefill and the conversation cache's park and restore. So the main session cannot simply be deleted.
 
 **What others do.** vLLM, SGLang and llama.cpp (`--kv-unified`) keep one pool shared by solo and batched requests. Strata's own
 Inkling engine routes the solo path through slot 0 (`docs/BATCHING.md:220-225`).
 
-**Smallest change.** Delete the separate main session when `--batch` is on, and run the solo path in slot 0, as Inkling does.
-This is an engine refactor, because captured graphs point at session buffers, but it removes memory and copies rather than adding
-a mechanism. The server side already has the switch (`_may_go_solo`, `STRATA_PARALLEL_SOLO`). Measure the memory first (plan G6).
+**Smallest change (revision 2, static).** Inkling has no scratch session: each request reads straight into its own slot of one
+shared pool, and GEN is slot 0 with a solo flag (`ink_serve.h:332-335`, `812`, `1105-1131`). The main engine cannot copy that
+without removing `ss` (196 uses). The smallest feasible version is an opt-in where **slot 0's session is `ss` itself**:
+- the three slot copy functions do nothing for slot 0;
+- one guard at request entry refuses any line that would write `ss` while slot 0 decodes;
+- the server clears `slot_held[0]` on GEN and uses slot 0 only for the solo path or the last admission.
+
+It saves one whole session: 677 MiB of VRAM per 64K session with K8V4 at `--kv-resident` off, or 199-424 MiB of VRAM plus
+510 MiB of pinned RAM when streamed (derived from the q4_lite geometry: 10 attention layers, 816 bytes per token per layer). It
+also saves one whole K/V copy per slot-0 admission. About 100-200 engine lines and 50-100 server lines. The risk is silent state
+corruption if anything writes `ss` while slot 0 decodes. The server rules are CPU-testable (`terminal/serve/test_parallel.py`,
+`test_slot_alloc.py`); the aliasing needs a GPU. Inside Strata's lineage, Basalt does the same: slot 0 is the solo session
+(`session_engine.cpp:169-177`). Do it only after the one-slot cost (plan R5) shows a real single-request loss on the 8 GB card.
+A server-only policy saves nothing: every admission needs a full-context `ss`.
 
 ### 6. Demand-driven KV allocation
 
@@ -207,6 +309,26 @@ with `trim`) all reserve address space and commit pages as needed. q4lite alread
 CPU-tested. The pinned host copy of streamed K/V is a second step. Single-request VRAM gains are small (×1.023 above), so measure
 slots specifically.
 
+**Revision 2: can q4lite's elastic K/V extend to streamed host K/V? (static, unconfirmed)**
+
+q4lite reserves one VMM range per attention array for the whole context in 2 MiB chunks, maps chunks before each write, and
+never moves the base, so captured graphs stay valid (`q4_kv_elastic.cu:42-58`, `85-97`; `q4_engine.cu:855`). It has no host or
+streamed K/V at all. The main engine's streamed K/V is one pinned host allocation per layer per session, for the whole context
+(`layer.cpp:936-953`), and its base pointers are recorded in graphs, DMA helpers and park/swap (`kv_stream.cu:33-58`,
+`conversation_snapshot.cpp:840-903`). So the idea extends ("reserve once, commit as you grow, never move the base") but q4lite's
+code does not. Options, all unbuilt:
+- host-located VMM (`cuMemCreate` with a host location) in one reserved range: kernels, graphs and DMA unchanged; Linux CUDA
+  only in the tree today (`split/src/store.cpp`); Windows and HIP unverified;
+- reserve address space, then commit and `cudaHostRegister` pieces as the context grows: the smallest change, but it needs device
+  pointer = host pointer per piece, and it is unsafe on HIP Windows (`pinned.cu:676-690`).
+
+On this computer: k8v4 is 816 bytes per cell per layer, about 0.50 GiB per 64K session. With `--batch 2` that is 3 sessions,
+about 1.49 GiB pinned, **if `--kv-resident` is in use**; the owner's settings do not say. A smaller `--max-context` already
+shrinks it with no code. A pure growth rule (commit size, grow target with step and refusal, shrink with hysteresis) was drafted
+and CPU-tested but not added to the tree: it is only worth it if plan R0 shows `--kv-resident` in the config. Basalt's elastic
+K/V (MIT, the same lineage) grows GPU-resident slot K/V by default, 4,096 cells per slot at start
+(`include/basalt/core/elastic_kv.hpp:13-14`); it does not solve the host copy.
+
 ### 7. Latency-aware scheduling
 
 **Evidence.** 3× V100 16 GB, Qwen4-35B-A3B: one 45K prompt read beside three decoding streams drops the writers to 9-33 tok/s
@@ -221,7 +343,7 @@ the FIFO numbers (short p95 166 s). Highest-response-ratio-next keeps short p99 
 **Smallest change.**
 1. Change the sort key in `_admit_next()` to the response ratio, or rank by prompt length within the aged class. It is one Python
    expression, and it can be tested with the existing `serve/test_admit_order.py` and the fake batched engine.
-2. It stays opt-in until a GPU run confirms it (plan G4).
+2. It stays opt-in until a GPU run confirms it (plan R5, admission order).
 
 The in-chunk decode interleave is the real fix for the writers' stall. It is the one engine change in this list that adds
 behaviour. vLLM's model fits it: decode first, then a capped prefill chunk, with the cap off when a request is alone
@@ -245,7 +367,7 @@ slower.
 
 Neither should be adopted without a trace replay.
 
-**Smallest change.** Capture one `--dump-routing` trace on real hardware (plan G1). Replay it through `bench_eviction.py` and
+**Smallest change.** Capture one `--dump-routing` trace on real hardware (plan R5). Replay it through `bench_eviction.py` and
 `replay_cache_policy.py`. Change nothing until a policy beats the current one in replay. Keep deferral out of the default path.
 
 ## What not to build
@@ -258,20 +380,21 @@ Neither should be adopted without a trace replay.
 - **Copy-on-write K/V paging** (problem 4), until a workload that branches past 262K tokens is measured.
 - **A unified memory manager** (problem 2), until it is tied to a failure rate.
 
-## Order of work
+## Order of work (revision 2)
 
-1. Merge patch 2 (more CPU tests) after a GPU configure check. Risk-free.
-2. Merge patch 1 after the GPU build and parking test (plan G0, G2). Then write the `generate.cpp` follow-up.
-3. Capture the routing trace (G1). It unblocks every problem-8 question offline.
-4. Measure the parked image size per token on the reference computer (G3). It confirms or moves the budget cliff. Add the
-   start-up warning if it holds.
-5. Measure slot memory and single-stream loss (G6), then decide on slot 0 as the solo session (5) and `--kv-grow` for slots (6).
-6. The `_admit_next()` key change, with a GPU A/B (G4).
-7. Lend-first on one GPU, on a box with 32 GB RAM or less (G5), only if such a box is available.
+Nothing is merged yet. The experimental branches stay separate until the reference computer has run them.
+
+1. Plan R0: read the existing logs. No GPU time, and it decides which R3 arms matter.
+2. Plan R1: build the four patches on the reference computer; this is the first nvcc compile of patches 3 and 4.
+3. Plan R3: the prompt-read fix. If a `--prefill` setting is enough, change the config and keep patch 3 as an experiment.
+4. Plan R4: the recurrent-state accounting. Then write the smallest of the three follow-ups it points to.
+5. Patch 1 and 2: merge after R1 passes on this PC (they were already ready).
+6. Later: the routing trace, the admission change, the one-slot cost, then slot 0 as the solo session and elastic host K/V.
 
 ## Unresolved assumptions
 
-- The reference computer's hardware and workload are unknown. The handoff was not delivered.
+- Revision 2: the exact production build commit (read `BUILD.json`); whether the config uses `--kv-resident`; the driver of the
+  owner's full-stack test (plan R4 needs it); the per-expert blob size of IQ3_XXS, which decides how many lent slots fit in RAM.
 - Byte sizes in E2 come from one model at int8 K/V on a P100. The read-time line in E4 comes from one RTX 3090.
 - Every "static" cause above was read from code, not traced at run time.
 - The external engines' behaviour was read at one commit each. It was run only for llama.cpp (on the CPU).

@@ -1,0 +1,526 @@
+From 1694563e0e491c40438b76f4b313859a21fc7fb4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 17:21:53 +0000
+Subject: [PATCH] [Engine] experimental: opt-in one-GPU lend reservation
+ (STRATA_SINGLE_LEND_RESERVE)
+
+On one GPU under a RAM budget the ranked complement fills first and the
+prompt path's lend region gets what is left. On a tight budget the lent
+slots are re-read from the files on every prompt chunk. A layer split
+already reserves its stage lend regions first (#6583, partial #7089).
+
+This adds the same reservation for one GPU, off by default:
+- STRATA_SINGLE_LEND_RESERVE unset, empty, 0, off or not understood:
+  nothing runs, the copy is the release's.
+- full or 1..100: that share of the lend region, highest slot first, is
+  reserved before the complement. The lend loop then fills it.
+- A dry pass counts the ranked experts the reservation pushes out of the
+  copy. The log line names them: decode reads them from the files. This
+  is the cost #7089 measured on splits (+9% decode with it off).
+- A layer split is untouched (the one-GPU rule needs no stage regions).
+
+generate.cpp (UNCOMPILED: written without a CUDA toolkit): with the
+opt-in set, the #467 soft fallback passes the lend region instead of -1,
+so the reservation reaches that path too.
+
+Tests: tests/core/single_lend_complement_test.cpp, registered next to
+split_lend_complement_test (Linux, not HIP, wrapped device calls). Run on
+CPU only, through a stub CUDA header harness that compiles the real
+expert_source.cpp: single_lend_complement_test PASS,
+split_lend_complement_test PASS. Not built with nvcc, not run on a GPU,
+no speed measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014PjdGTghhM37B9toPydbBz
+---
+ engine/cmake/strata_gpu_engine.cmake          |  10 +
+ engine/include/strata/core/expert_source.hpp  |  15 +
+ engine/src/core/expert_source.cpp             |  83 +++++-
+ engine/src/program/generate.cpp               |   8 +-
+ .../core/single_lend_complement_test.cpp      | 279 ++++++++++++++++++
+ 5 files changed, 392 insertions(+), 3 deletions(-)
+ create mode 100644 engine/tests/core/single_lend_complement_test.cpp
+
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 1729c05fc..b26449275 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -375,6 +375,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+         -Wl,--wrap=cudaMemGetInfo -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost)
+       add_test(NAME split_lend_complement_test COMMAND split_lend_complement_test)
+       set_tests_properties(split_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
++      # EXPERIMENTAL (STRATA_SINGLE_LEND_RESERVE): the same reservation on one GPU, off by default
++      add_executable(single_lend_complement_test tests/core/single_lend_complement_test.cpp)
++      target_link_libraries(single_lend_complement_test PRIVATE strata_engine)
++      target_link_options(single_lend_complement_test PRIVATE
++        -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree -Wl,--wrap=cudaMemset -Wl,--wrap=cudaMemcpy
++        -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize
++        -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice
++        -Wl,--wrap=cudaMemGetInfo -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost)
++      add_test(NAME single_lend_complement_test COMMAND single_lend_complement_test)
++      set_tests_properties(single_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+     endif()
+   endif()
+   # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
+diff --git a/engine/include/strata/core/expert_source.hpp b/engine/include/strata/core/expert_source.hpp
+index 6a3ddb166..c6306bddc 100644
+--- a/engine/include/strata/core/expert_source.hpp
++++ b/engine/include/strata/core/expert_source.hpp
+@@ -196,6 +196,15 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
+ /// "0" none (the complement first, as before #6583), "1".."99" that percent, anything else or unset: all (100).  `why` (optional) says which rule decided.
+ int split_lend_reserve_percent(const char* env, std::string* why = nullptr);
+ 
++/// EXPERIMENTAL, opt-in: the one-GPU form of the #6583 reservation.  On one GPU under a RAM budget the ranked complement
++/// fills first and the prompt path's lend region gets what is left, so a tight budget can leave lent slots to be re-read
++/// from the files on every prompt chunk.  This reserves the first `percent` of the lend region (highest slot first, the
++/// slots a short prompt borrows) BEFORE the complement is filled.  The bytes come out of the complement's coldest tail,
++/// which decode reads: the cost is the one #7089 measured on splits.  `env` is STRATA_SINGLE_LEND_RESERVE: unset, empty,
++/// "0", "off" or anything not understood: 0 (off, the released behaviour); "full": 100; "1".."100": that percent.
++/// `why` (optional) says which rule decided.
++int single_lend_reserve_percent(const char* env, std::string* why = nullptr);
++
+ }  // namespace detail
+ 
+ 
+@@ -829,6 +838,10 @@ public:
+     uint64_t locked_bytes() const { return complement_locked_; }
+     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
+     int64_t resident_lent_slots() const { return complement_lent_slots_; }
++    /// EXPERIMENTAL (STRATA_SINGLE_LEND_RESERVE): the bytes the one-GPU lend reservation took from the budget before the
++    /// complement, and the ranked complement experts it pushed out of the copy (decode reads those from the files).
++    uint64_t single_lend_reserved_bytes() const { return single_lend_reserved_bytes_; }
++    int64_t single_lend_displaced() const { return single_lend_displaced_; }
+ 
+     // ---- the resident RAM mode and the adaptive tier.  A swap puts `in` (held here) into a GPU slot and evicts
+     // `out` (held only by that slot).  Before the slot is overwritten the caller copies it back into an exchange
+@@ -1300,6 +1313,8 @@ private:
+     bool complement_ready_ = false;
+     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
+     int64_t complement_lent_slots_ = 0;
++    uint64_t single_lend_reserved_bytes_ = 0;   // EXPERIMENTAL: see single_lend_reserved_bytes()
++    int64_t single_lend_displaced_ = 0;
+     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
+     bool budget_automatic_ = false;           ///< budget_is_automatic
+     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index 9431dc180..60c55d666 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -372,6 +372,24 @@ int split_lend_reserve_percent(const char* env, std::string* why) {
+     return 100;
+ }
+ 
++int single_lend_reserve_percent(const char* env, std::string* why) {
++    auto say = [&](const std::string& s) { if (why != nullptr) *why = s; };
++    if (env != nullptr && env[0] != '\0') {
++        const std::string v(env);
++        if (v == "full") { say("STRATA_SINGLE_LEND_RESERVE=full"); return 100; }
++        char* end = nullptr;
++        const long n = std::strtol(env, &end, 10);
++        if (end != env && *end == '\0' && n >= 0 && n <= 100) {
++            say(std::string("STRATA_SINGLE_LEND_RESERVE=") + v);
++            return (int) n;
++        }
++        say(std::string("STRATA_SINGLE_LEND_RESERVE=") + v + " is not understood: off");
++        return 0;
++    }
++    say("off, the default");
++    return 0;
++}
++
+ bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {
+     if (in == out || in >= offsets.size() || out >= offsets.size() || offsets[in] == kNoCacheComplement ||
+         offsets[out] != kNoCacheComplement) return false;
+@@ -1727,6 +1745,8 @@ void FileExpertSource::close() {
+     complement_ready_ = false;
+     complement_locked_ = 0;
+     complement_lent_slots_ = 0;
++    single_lend_reserved_bytes_ = 0;
++    single_lend_displaced_ = 0;
+     if (!maps_.empty()) {
+         for (Map& m : maps_) {
+ #if defined(_WIN32)
+@@ -4183,7 +4203,66 @@ bool FileExpertSource::pin_cache_complement(
+                 if (stage_lend_reserve >= budget_bytes) break;
+             }
+         }
+-        const uint64_t comp_cap = budget_bytes - stage_lend_reserve;
++        // EXPERIMENTAL, opt-in (STRATA_SINGLE_LEND_RESERVE): the #6583 reservation on one GPU.  With the setting unset
++        // nothing below runs and the copy is the one the release builds.  With it set, the first `percent` of the lend
++        // region (highest slot first, the order the borrowing takes them) is reserved before the ranked complement, which
++        // the lend loop further down then fills.  The bytes come out of the complement's coldest tail, which decode reads;
++        // the dry pass counts those experts so the log says what decode gives up.
++        uint64_t single_lend_reserve = 0;
++        single_lend_reserved_bytes_ = 0;
++        single_lend_displaced_ = 0;
++        const bool single_lend = stage_lend_regions_.empty() && lend_from_slot >= 0 && lend_from_slot < n_slots &&
++                                 additional_gpu_pairs.empty();
++        int single_percent = 0;
++        std::string single_why;
++        if (single_lend) single_percent = detail::single_lend_reserve_percent(std::getenv("STRATA_SINGLE_LEND_RESERVE"), &single_why);
++        int64_t single_take = 0, single_region = 0;
++        if (single_percent > 0) {
++            std::vector<size_t> order;   // the pairs in the lend region, highest slot first (as the lend loop below)
++            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
++                if (pair_slot[i] >= lend_from_slot && pair_slot[i] < n_slots) order.push_back(i);
++            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pair_slot[a] > pair_slot[b]; });
++            single_region = (int64_t) order.size();
++            const size_t take = (order.size() * (size_t) single_percent + 99) / 100;
++            const uint64_t room = budget_bytes - stage_lend_reserve;
++            for (size_t k = 0; k < take; ++k) {
++                const uint64_t b = layer_blob_bytes_[(size_t) primary_gpu_pairs[order[k]].first];
++                if (b > room - single_lend_reserve) break;   // the lend loop stops at the same pair
++                single_lend_reserve += b;
++                ++single_take;
++            }
++        }
++        const uint64_t comp_cap = budget_bytes - stage_lend_reserve - single_lend_reserve;
++        if (single_lend_reserve > 0 && rank != nullptr) {
++            // the dry pass: what the ranked complement would have kept without the reservation
++            const uint64_t cap0 = budget_bytes - stage_lend_reserve;
++            std::vector<uint8_t> seen(offsets.size(), 0);
++            uint64_t at0 = 0, at1 = 0;
++            int64_t held0 = 0, held1 = 0;
++            for (const auto& pr : *rank) {
++                if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
++                const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
++                if (offsets[i] == kNoComplement || seen[i]) continue;
++                seen[i] = 1;
++                const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
++                if (b <= cap0 - at0) { at0 += b; ++held0; }
++                if (b <= comp_cap - at1) { at1 += b; ++held1; }
++            }
++            single_lend_displaced_ = held0 - held1;
++            std::fprintf(stderr, "FileExpertSource: EXPERIMENTAL one-GPU lend reservation (%s): %lld of the lend region's %lld "
++                                 "slots, %.2f GiB, reserved before the complement; the complement keeps %lld fewer ranked experts "
++                                 "(%.2f GiB) that decode now reads from the files\n",
++                         single_why.c_str(), (long long) single_take, (long long) single_region,
++                         (double) single_lend_reserve / 1073741824.0, (long long) single_lend_displaced_,
++                         (double) (at0 - at1) / 1073741824.0);
++        } else if (single_lend_reserve > 0) {
++            std::fprintf(stderr, "FileExpertSource: EXPERIMENTAL one-GPU lend reservation (%s): %lld of the lend region's %lld "
++                                 "slots, %.2f GiB, reserved before the complement (no expert profile: the complement keeps no "
++                                 "ranked expert either way)\n",
++                         single_why.c_str(), (long long) single_take, (long long) single_region,
++                         (double) single_lend_reserve / 1073741824.0);
++        }
++        single_lend_reserved_bytes_ = single_lend_reserve;
+         uint64_t at = 0;
+         int64_t held = 0;
+         if (rank != nullptr)
+@@ -4197,7 +4276,7 @@ bool FileExpertSource::pin_cache_complement(
+                 at += b;
+                 ++held;
+             }
+-        if (what_fits && held == 0 && stage_lend_reserve == 0) {   // #467: nothing to keep - the caller's plain mmap fallback, not an empty copy
++        if (what_fits && held == 0 && stage_lend_reserve == 0 && single_lend_reserve == 0) {   // #467: nothing to keep - the caller's plain mmap fallback, not an empty copy
+             err = "FileExpertSource: available memory cannot hold any expert of the complement";
+             return false;
+         }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index deecc8759..cb3c2ffbb 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -12921,7 +12921,13 @@ int main(int argc, char** argv) {
+             // budget path (sized by available memory) instead of none: the misses outside it read the same file bytes
+             // the mmap fallback reads, so the answers are unchanged.  Nothing pinned: the old fallback below.
+             whole_err = err;
+-            resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, -1, o.resident_headroom,
++            // EXPERIMENTAL, UNCOMPILED IN REVIEW (no CUDA toolkit where it was written): with the opt-in
++            // STRATA_SINGLE_LEND_RESERVE set, the soft fallback keeps the prompt path's lend region too, so the
++            // one-GPU reservation reaches this path.  Unset: -1, the released call.
++            const int64_t soft_lend_from =
++                stage_pairs.empty() && strata::core::detail::single_lend_reserve_percent(std::getenv("STRATA_SINGLE_LEND_RESERVE")) > 0
++                    ? lend_from : -1;
++            resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, soft_lend_from, o.resident_headroom,
+                                                    strata::core::FileExpertSource::kResidentWhatFits, &rank_all);
+             if (resident_ok)
+                 std::fprintf(stderr, "strata generate: WARNING: the whole resident RAM mode does not fit (%s); %.2f "
+diff --git a/engine/tests/core/single_lend_complement_test.cpp b/engine/tests/core/single_lend_complement_test.cpp
+new file mode 100644
+index 000000000..9fe7d6900
+--- /dev/null
++++ b/engine/tests/core/single_lend_complement_test.cpp
+@@ -0,0 +1,279 @@
++// EXPERIMENTAL (STRATA_SINGLE_LEND_RESERVE): the #6583 lend reservation on ONE GPU.  Under a RAM budget the
++// ranked complement fills first and the prompt path's lend region gets what is left; the opt-in reserves the lend
++// region first, out of the complement's coldest tail (which decode reads).  Off by default: the copy is the
++// release's.  Runs on a CPU-only PC with the device calls wrapped at the link, as split_lend_complement_test.
++#include "strata/core/expert_source.hpp"
++#include "strata/kernels/cpu/expert_layout.hpp"
++
++#include <cuda_runtime.h>
++
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <system_error>
++#include <utility>
++#include <vector>
++
++// ---- the wrapped device calls: memory is ordinary memory and every operation completes at once.
++extern "C" cudaError_t __wrap_cudaMalloc(void** p, size_t n) {
++    *p = std::malloc(n);
++    return *p ? cudaSuccess : cudaErrorMemoryAllocation;
++}
++extern "C" cudaError_t __wrap_cudaFree(void* p) { std::free(p); return cudaSuccess; }
++extern "C" cudaError_t __wrap_cudaMemset(void* d, int v, size_t n) { std::memset(d, v, n); return cudaSuccess; }
++extern "C" cudaError_t __wrap_cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k) {
++    std::memcpy(d, s, n);
++    return cudaSuccess;
++}
++extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t st) {
++    std::memcpy(d, s, n);
++    return cudaSuccess;
++}
++extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t st) { return cudaSuccess; }
++extern "C" cudaError_t __wrap_cudaDeviceSynchronize(void) { return cudaSuccess; }
++extern "C" cudaError_t __wrap_cudaGetLastError(void) { return cudaSuccess; }
++extern "C" cudaError_t __wrap_cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
++extern "C" cudaError_t __wrap_cudaSetDevice(int d) { return cudaSuccess; }
++extern "C" cudaError_t __wrap_cudaMemGetInfo(size_t* free_b, size_t* total_b) {
++    *free_b = 64ull << 30;
++    *total_b = 128ull << 30;
++    return cudaSuccess;
++}
++extern "C" cudaError_t __wrap_cudaHostAlloc(void** p, size_t n, unsigned f) {
++    *p = std::malloc(n);
++    return *p ? cudaSuccess : cudaErrorMemoryAllocation;
++}
++extern "C" cudaError_t __wrap_cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }
++
++namespace fs = std::filesystem;
++
++namespace {
++
++constexpr int64_t kLayers = 2;
++constexpr int64_t kExperts = 4;
++constexpr int64_t kSlots = 4;        // the one GPU cache: (0,0) (0,1) (1,0) (1,1), slots 0..3 in that order
++constexpr int64_t kLendFrom = 2;     // the prompt path borrows slots 2 and 3: (1,0) and (1,1)
++
++void require(bool ok, const std::string& message) {
++    if (!ok) throw std::runtime_error(message);
++}
++
++void set_env(const char* name, const char* value) {
++    if (value != nullptr) setenv(name, value, 1);
++    else unsetenv(name);
++}
++
++struct TempDirectory {
++    fs::path path;
++    TempDirectory() {
++        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
++        path = fs::temp_directory_path() / ("strata-single-lend-test-" + std::to_string(stamp));
++        fs::create_directories(path);
++    }
++    ~TempDirectory() {
++        std::error_code ignored;
++        fs::remove_all(path, ignored);
++    }
++};
++
++uint8_t truth_byte(int64_t l, int64_t e, size_t i) {
++    return (uint8_t) ((i * 131u + (size_t) (l * kExperts + e) * 37u) ^ (i >> 8));
++}
++
++// One GPU: its cache holds experts 0 and 1 of both layers; the complement - what the cache does not hold - is
++// experts 2 and 3 of both layers, 4 blobs.  The profile ranks (0,2) (1,2) (0,3) (1,3), hottest first.
++struct Rig {
++    std::vector<std::vector<uint8_t>> truth;
++    TempDirectory dir;
++    strata::core::FileExpertSource src;
++    strata::core::ExpertCache cache;
++    size_t blob = 0;
++    std::vector<std::pair<int32_t, int32_t>> rank{{0, 2}, {1, 2}, {0, 3}, {1, 3}};
++
++    Rig() {
++        std::string err;
++        require(strata::kernels::cpu::expert_layout_load(dir.path.string(), kLayers, kExperts, err), err);
++        blob = (size_t) strata::kernels::cpu::BLOB;
++        truth.resize((size_t) kLayers * kExperts);
++        {
++            std::ofstream out(dir.path / "experts.bin", std::ios::binary);
++            for (int64_t l = 0; l < kLayers; ++l)
++                for (int64_t e = 0; e < kExperts; ++e) {
++                    std::vector<uint8_t>& t = truth[(size_t) l * kExperts + e];
++                    t.resize(blob);
++                    for (size_t i = 0; i < blob; ++i) t[i] = truth_byte(l, e, i);
++                    out.write((const char*) t.data(), (std::streamsize) blob);
++                }
++            require((bool) out, "fixture write failed");
++        }
++        require(src.open(dir.path.string(), kLayers, kExperts, err), err);
++        require(cache.open(kSlots, kLayers, kExperts, blob, err), err);
++        for (int64_t l = 0; l < kLayers; ++l)
++            for (int64_t e = 0; e < 2; ++e) {
++                const int32_t s = cache.admit(l, e);
++                require(s >= 0 && cache.fill_slot_blocking(s, truth[(size_t) l * kExperts + e].data(), err), err);
++            }
++        require(cache.slot_of(1, 0) == 2 && cache.slot_of(1, 1) == 3, "the fixture expects the cache to fill from slot 0 up");
++    }
++
++    // pin_cache_complement on the one-GPU path (no additional pairs, no stage regions), the setting as given
++    bool pin(const char* setting, uint64_t budget_blobs, bool ranked, std::string& err) {
++        set_env("STRATA_SINGLE_LEND_RESERVE", setting);
++        const bool ok = src.pin_cache_complement(cache, err, false, {}, kLendFrom, 0, budget_blobs * (uint64_t) blob,
++                                                 ranked ? &rank : nullptr);
++        set_env("STRATA_SINGLE_LEND_RESERVE", nullptr);
++        return ok;
++    }
++
++    std::string held() const {   // which experts the copy holds, "1" per pair, layer-major
++        std::string s;
++        for (int64_t l = 0; l < kLayers; ++l)
++            for (int64_t e = 0; e < kExperts; ++e) s += src.has_resident(l, e) ? '1' : '0';
++        return s;
++    }
++};
++
++// The released behaviour, unchanged: the ranked complement fills the 4-blob budget and the lend region gets nothing.
++// "0", "off" and a word the rule does not know are the same as unset.
++void test_off_is_the_release() {
++    std::string ref;
++    for (const char* setting : {(const char*) nullptr, "", "0", "off", "yes", "-5", "101"}) {
++        Rig rig;
++        std::string err;
++        require(rig.pin(setting, 4, true, err), err);
++        const std::string tag = std::string("setting '") + (setting ? setting : "(unset)") + "': ";
++        require(rig.src.resident_bytes() == 4 * (uint64_t) rig.blob, tag + "the copy did not fill the budget");
++        require(rig.src.resident_lent_slots() == 0, tag + "the lend region should get nothing after the complement");
++        require(rig.src.single_lend_reserved_bytes() == 0 && rig.src.single_lend_displaced() == 0, tag + "reserved with the opt-in off");
++        require(rig.held() == "00110011", tag + "held " + rig.held());
++        if (ref.empty()) ref = rig.held();
++        require(rig.held() == ref, tag + "differs from unset");
++    }
++}
++
++// full: the whole 2-slot lend region first, then the hottest two complement experts.  The coldest two are displaced:
++// decode reads them from the files.
++void test_full_reserves_the_region() {
++    Rig rig;
++    std::string err;
++    require(rig.pin("full", 4, true, err), err);
++    require(rig.src.resident_bytes() == 4 * (uint64_t) rig.blob, "the copy did not fill the budget");
++    require(rig.src.resident_lent_slots() == 2, "full should keep both lent slots");
++    require(rig.src.single_lend_reserved_bytes() == 2 * (uint64_t) rig.blob, "full should reserve two blobs");
++    require(rig.src.single_lend_displaced() == 2, "two ranked experts should be displaced");
++    require(rig.held() == "00101110", "held " + rig.held());   // (0,2) (1,0) (1,1) (1,2)
++
++    // the lent experts come from the copy, the displaced ones from the file, both with the right bytes
++    std::vector<uint8_t> dst(rig.blob);
++    for (int64_t e : {0, 1}) {
++        require(rig.src.blob(1, e) == rig.src.resident_blob(1, e), "a lent expert is not served from the copy");
++        require(rig.src.copy_blob(1, e, dst.data()) && dst == rig.truth[(size_t) kExperts + e], "wrong bytes for a lent expert");
++    }
++    require(rig.src.file_reads() == 0, "a lent expert was read from the file");
++    require(rig.src.copy_blob(1, 3, dst.data()) && dst == rig.truth[(size_t) kExperts + 3], "the displaced expert lost its file fallback");
++    require(rig.src.file_read_bytes() == (uint64_t) rig.blob, "the displaced expert should be one blob read from the file");
++}
++
++// 50: one of the two lend slots (the highest, slot 3 = (1,1)), then the three hottest complement experts.
++void test_partial() {
++    Rig rig;
++    std::string err;
++    require(rig.pin("50", 4, true, err), err);
++    require(rig.src.resident_bytes() == 4 * (uint64_t) rig.blob, "the copy did not fill the budget");
++    require(rig.src.resident_lent_slots() == 1, "50 should keep one lent slot");
++    require(rig.src.single_lend_reserved_bytes() == (uint64_t) rig.blob, "50 should reserve one blob");
++    require(rig.src.single_lend_displaced() == 1, "one ranked expert should be displaced");
++    require(rig.held() == "00110110", "held " + rig.held());   // (0,2) (0,3) (1,1) (1,2)
++}
++
++// With room for everything the reservation costs nothing: every setting keeps the same copy.
++void test_no_cost_when_it_fits() {
++    for (const char* setting : {(const char*) nullptr, "full", "50"}) {
++        Rig rig;
++        std::string err;
++        require(rig.pin(setting, 6, true, err), err);
++        require(rig.src.resident_lent_slots() == 2 && rig.held() == "00111111", std::string("6 blobs hold all: ") + rig.held());
++        require(rig.src.single_lend_displaced() == 0, "nothing should be displaced when the budget holds both");
++    }
++}
++
++// A reservation larger than the budget is capped by it, as the lend loop is: no ranked expert, the region's tail.
++void test_reserve_capped_by_budget() {
++    Rig rig;
++    std::string err;
++    require(rig.pin("full", 1, true, err), err);
++    require(rig.src.resident_bytes() == (uint64_t) rig.blob, "the copy should hold one blob");
++    require(rig.src.resident_lent_slots() == 1 && rig.src.has_resident(1, 1), "the highest lent slot should be kept");
++    require(rig.src.single_lend_displaced() == 1, "the one ranked expert that fitted is displaced");
++}
++
++// No expert profile: the ranked complement keeps nothing either way, so the opt-in changes nothing.
++void test_unranked_unchanged() {
++    std::string off, full;
++    for (const char* setting : {(const char*) nullptr, "full"}) {
++        Rig rig;
++        std::string err;
++        require(rig.pin(setting, 4, false, err), err);
++        (setting ? full : off) = rig.held();
++    }
++    require(off == full, "without a profile the opt-in should change nothing: " + off + " vs " + full);
++}
++
++// The setting does not reach a layer split: with stage regions the split's own rule (STRATA_SPLIT_LEND_RESERVE) decides.
++void test_split_ignores_it() {
++    std::string off, full;
++    for (const char* setting : {(const char*) nullptr, "full"}) {
++        Rig rig;
++        std::string err;
++        rig.src.stage_lend_regions({{{1, 1}, {1, 0}}});
++        set_env("STRATA_SPLIT_LEND_RESERVE", "0");
++        const bool ok = rig.pin(setting, 4, true, err);
++        set_env("STRATA_SPLIT_LEND_RESERVE", nullptr);
++        require(ok, err);
++        require(rig.src.single_lend_reserved_bytes() == 0, "the one-GPU reservation ran on a split");
++        (setting ? full : off) = rig.held();
++    }
++    require(off == full, "the one-GPU setting changed a split's copy: " + off + " vs " + full);
++}
++
++void test_percent_rule() {
++    using strata::core::detail::single_lend_reserve_percent;
++    std::string why;
++    require(single_lend_reserve_percent(nullptr, &why) == 0 && !why.empty(), "unset is off");
++    require(single_lend_reserve_percent("") == 0, "empty is off");
++    require(single_lend_reserve_percent("0") == 0, "0 is off");
++    require(single_lend_reserve_percent("off") == 0, "off is off");
++    require(single_lend_reserve_percent("auto") == 0, "auto is not a value here: off");
++    require(single_lend_reserve_percent("full") == 100, "full is all");
++    require(single_lend_reserve_percent("100") == 100, "100 is all");
++    require(single_lend_reserve_percent("25") == 25, "a percent is taken as given");
++    require(single_lend_reserve_percent("101") == 0, "out of range is off");
++    require(single_lend_reserve_percent("-5") == 0, "negative is off");
++    require(single_lend_reserve_percent("12x") == 0, "trailing text is off");
++}
++
++}  // namespace
++
++int main() {
++    try {
++        test_percent_rule();
++        test_off_is_the_release();
++        test_full_reserves_the_region();
++        test_partial();
++        test_no_cost_when_it_fits();
++        test_reserve_capped_by_budget();
++        test_unranked_unchanged();
++        test_split_ignores_it();
++        std::cout << "single_lend_complement_test: PASS\n";
++        return 0;
++    } catch (const std::exception& error) {
++        std::cerr << "single_lend_complement_test: " << error.what() << '\n';
++        return 1;
++    }
++}
+-- 
+2.43.0
+

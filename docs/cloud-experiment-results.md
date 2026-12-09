@@ -1,6 +1,7 @@
 # Cloud experiment results (CPU only, no model)
 
-Date: 2026-12-09. Strata commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5` (2026-12-08), engine 0.1.74.
+Date: 2026-12-09, revised the same day (E6-E9, patches 3 and 4). Strata commit `3c18849d1ec6a9d737c05a691b0f339f502da6e5`
+(2026-12-08), engine 0.1.74 in the docs (CMake says 0.1.78); production on the reference computer is 0.1.76.
 
 Every experiment here ran in a cloud container with no GPU and no model weights. The container had 4 CPU cores and 15 GiB of RAM,
 and ran Ubuntu 24.04 with g++ 13.3.0, CMake 3.28.3 and Python 3.13.
@@ -23,6 +24,10 @@ The sources and raw outputs are in [cloud-experiments/](cloud-experiments/). Eac
 | E3 | Thread and address sanitizers on the parking code | segment pool, buffer pool, conversation cache tests | Clean | Real run, CPU |
 | E4 | Admission order under load | `StrataEngine._admit_next` in `terminal/serve/server.py` | Short-first with 30 s aging gives FIFO results at 95% load. HRRN keeps short p99 at 17.4 s. | Synthetic, read time fitted to an RTX 3090 measurement |
 | E5 | Expert cache trace replay | `terminal/tools/bench_eviction.py`, `replay_cache_policy.py` | **Blocked.** No routing trace exists in the repository. | Not run |
+| E6 | Wrapped-CUDA policy tests on a CPU (revision 2) | `expert_source.cpp` and friends, through stub CUDA headers | `split_lend_complement_test` PASS at `3c18849` and with patch 3; `single_lend_complement_test` PASS | Real run, CPU |
+| E7 | Patches 3 and 4 against the CPU preset (revision 2) | each branch, and all four patches together | 208/208 per branch; 214/214 for the four together; 3 skipped each time | Real run, CPU |
+| E8 | Host syntax check of `generate.cpp` (revision 2) | `generate.cpp` at `3c18849` and with patches 1-4 | Passes with stub CUDA headers and the q4_lite defines. Not a compile. | Real run, CPU |
+| E9 | Patch application from the base commit (revision 2) | the commands in the validation plan, R1 | See the section | Real run, fresh clone |
 
 ## E0. The CPU test preset
 
@@ -253,7 +258,7 @@ The brief says not to invent routing traces, so E5 was not run. The tools' own t
 
 The file is [experimental-patches/0001-…](experimental-patches/0001-Engine-conversation-cache-a-refused-park-keeps-the-o.patch). It is on
 branch `exp/park-refusal-keeps-superseded` (commit `516000a8f62649d0d0e502957cfafdf45cb0949f`), based on `3c18849`.
-That branch was not pushed.
+It is pushed to the authorized fork, `reldo-dev/Strata`, and not merged.
 
 What it changes:
 - A new read-only `room_after_superseded()` asks: would `make_room()` succeed once the superseded entries are gone? It counts
@@ -283,14 +288,110 @@ Tests:
 ## Patch 2: the CPU preset runs five more tests
 
 The file is [experimental-patches/0002-…](experimental-patches/0002-Engine-cpu-check-register-five-host-only-policy-test.patch). It is on
-branch `exp/cpu-check-registers-host-policy-tests` (commit `10aa9ce0c4fe24b1f860a04308f2756e46ee7129`). That branch was not
-pushed.
+branch `exp/cpu-check-registers-host-policy-tests` (commit `10aa9ce0c4fe24b1f860a04308f2756e46ee7129`). It is pushed to the
+authorized fork, `reldo-dev/Strata`, and not merged.
 
 What it changes: it registers the five tests from E0 in `engine/CMakeLists.txt`, only when neither CUDA nor HIP is enabled.
 5/5 pass in 1.35 s.
 
 Not checked: a CUDA or HIP configure, to confirm there are no duplicate target names. There is no nvcc here. The guard is written
 so a GPU configure skips the block.
+
+## E6. Wrapped-CUDA policy tests on a CPU (revision 2)
+
+What it checks: whether the engine's own `split_lend_complement_test`, which is registered only in GPU builds, can run with no
+CUDA toolkit, so that a one-GPU version of its rule can be tested here.
+
+How: [cloud-experiments/cpustub/](cloud-experiments/cpustub/) has host-only `cuda_runtime.h`, `cuda.h` and `cuda_fp16.h`, a
+plain-memory `cuda_stub.cpp`, and `tools/run_stub_test.sh`. The script compiles the real `expert_source.cpp`,
+`expert_cache.cpp`, `remote_experts.cpp`, `conversation_memory.cpp`, `platform/memory.cpp`, `expert_layout.cpp`, `pinned.cu`
+(as C++) and `kernels/cpu/pool.cpp`, then links the test with the 13 `--wrap` flags CMake uses.
+
+```sh
+docs/cloud-experiments/cpustub/tools/run_stub_test.sh engine engine/tests/core/split_lend_complement_test.cpp /tmp/slt
+```
+
+Results:
+- `split_lend_complement_test` at `3c18849`: PASS.
+- With patch 3 applied: `single_lend_complement_test` PASS, `split_lend_complement_test` PASS.
+- With all four patches applied: both PASS.
+
+Limits: the stubs only stand in for the calls these tests reach. The link ignores unresolved symbols, so a path that reaches an
+unstubbed call would crash, not fail to link.
+
+## E7. Patches 3 and 4 against the CPU preset (revision 2)
+
+`cmake --preset cpu-check && cmake --build --preset cpu-check && ctest --preset cpu-check`, in a separate worktree per branch,
+and once with all four patches applied in order to `3c18849`:
+
+| Tree | Tests | Failed | Skipped |
+|---|---|---|---|
+| `exp/single-gpu-lend-reserve` (patch 3) | 208 | 0 | 3 (`io_priority_test`, `expert_parity`, `pool_test`) |
+| `exp/recurrent-state-accounting` (patch 4) | 208 | 0 | 3 |
+| Patches 1-4 together | 214 | 0 | 3 |
+
+Patch 3's own test is not in this preset: like the split test it is registered only in GPU builds (it needs the `--wrap` link),
+so E6 is where it ran. Patch 4's checks are in `conversation_cache_test`: 14,420 checks with patch 4 alone, 14,422 with patches 1
+and 4.
+
+## E8. Host syntax check of `generate.cpp` (revision 2)
+
+What it checks: that the uncompiled `generate.cpp` hunks of patches 3 and 4 at least name real variables and types.
+
+```sh
+docs/cloud-experiments/cpustub/tools/syntax_check_generate.sh engine
+```
+
+It runs `g++ -std=c++20 -fsyntax-only` with the stub headers and `STRATA_HAVE_DFLASH2`, `STRATA_WITH_LOOP`, `STRATA_KV_FP8`,
+`STRATA_Q4_OPT` and `STRATA_PREFILL_FUSED`, and the q4_lite geometry header. The stubs needed four rounds of additions (graph
+types, `cudaStreamQuery`, `cudaLaunchHostFunc`, default stream arguments, template `cudaMalloc`). Then:
+- `3c18849` unchanged: no errors.
+- Patch 3 alone, patch 4 alone, and patches 1-4 together: no errors.
+
+This is not a compile. Device code, `#ifdef` branches for HIP, Windows and Metal, the link and the run are all untested. The first
+real compile of these hunks is plan R1.
+
+## E9. Patch application from the base commit (revision 2)
+
+Revision 1's plan ran `git am docs/experimental-patches/…` after switching to `3c18849`. That cannot work: the patch files are on
+the docs branch, not on the base. The revised plan (R1) takes them out with `git archive` before switching.
+
+<!-- E9-RESULT -->
+
+## Patch 3: one-GPU lend reservation (revision 2)
+
+The file is [experimental-patches/0003-…](experimental-patches/0003-Engine-experimental-opt-in-one-GPU-lend-reservation.patch),
+on branch `exp/single-gpu-lend-reserve` (commit `1694563e0e491c40438b76f4b313859a21fc7fb4`), pushed to the authorized fork and
+not merged.
+
+What it changes: `STRATA_SINGLE_LEND_RESERVE` (unset: off) reserves part or all of the one-GPU lend region before the ranked
+complement, and logs how many ranked experts that pushes out of the RAM copy. With the opt-in set, `generate.cpp`'s soft fallback
+keeps a lend region too. **That `generate.cpp` hunk is uncompiled by nvcc.** See the
+[architecture review, problem 1](runtime-architecture-review.md#1-ram-aware-prefill-planning).
+
+The test fixture: one GPU cache of 4 slots holding experts 0-1 of 2 layers; the complement is experts 2-3 (4 blobs), ranked
+(0,2), (1,2), (0,3), (1,3); the lend region is slots 2-3.
+
+| Setting, budget | RAM copy holds | Lent slots kept | Ranked experts displaced |
+|---|---|---|---|
+| unset, `0`, `off`, `yes`, `-5`, `101`, empty; 4 blobs | the 4 complement experts | 0 of 2 | 0 |
+| `full`; 4 blobs | (0,2), (1,2) and both lent experts | 2 of 2 | 2 |
+| `50`; 4 blobs | (0,2), (0,3), (1,2) and slot 3's expert | 1 of 2 | 1 |
+| unset, `full`, `50`; 6 blobs | everything | 2 of 2 | 0 |
+| `full`; 1 blob | slot 3's expert | 1 of 2 | 1 |
+
+It also checks that lent experts are served from the copy with the file's bytes and no file read, that a displaced expert is
+one blob read from the file, that no profile means no change, and that a split ignores the setting.
+
+## Patch 4: recurrent-state accounting (revision 2)
+
+The file is [experimental-patches/0004-…](experimental-patches/0004-Engine-experimental-opt-in-recurrent-state-accounting.patch),
+on branch `exp/recurrent-state-accounting` (commit `d2b2cb2f2cf1eb155ac35bb05c892ab50665a7c1`), pushed and not merged.
+
+What it changes: header helpers that sum the recurrent-state bytes of a chain, an image and the whole cache, and one log line
+naming each holder and the total outside `--conversation-cache-mib`. With `STRATA_RECURRENT_ACCOUNT=1`, `generate.cpp` prints it at
+each request's start and after each batch admission. **That hunk is uncompiled by nvcc.** No behaviour changes. 12 new checks
+in `conversation_cache_test`.
 
 ## Failed and negative experiments
 
@@ -307,14 +408,21 @@ These are kept on purpose.
 3. **The first E2 byte model overstated sizes.** It kept token ids for every checkpoint of every turn, at 64 times scale. Fixed by
    keeping ids only on the last turn's checkpoint. The cliff numbers above are from the fixed model.
 4. **The ordering fix has no effect in E2** (finding 1 there). This is a negative result for patch 1's impact.
-5. **llama.cpp's `test-backend-ops` on a CPU-only build tests nothing by default**: it skips the CPU backend, which is its
+5. **Revision 2: the first expected value in `single_lend_complement_test`'s 50% case was wrong.** The test asked for 5 experts in a
+   4-blob copy; its own comment listed the right 4. The code was right; the test was fixed.
+6. **Revision 2: the first stub link crashed.** `active_numa_split` was unresolved and the link ignores unresolved symbols, so the
+   test segfaulted inside `expert_source.cpp`. Compiling `kernels/cpu/pool.cpp` fixed it. This is why E6 warns that a missing
+   stub crashes rather than fails to link.
+7. **llama.cpp's `test-backend-ops` on a CPU-only build tests nothing by default**: it skips the CPU backend, which is its
    reference. With `-b CPU` it compares the CPU with itself (98/98 GDN cases "OK"). That is a smoke test, not a check.
 
 ## Blockers recorded
 
 | Blocker | Effect |
 |---|---|
-| The "attached benchmark reports and system handoff" were not attached | All evidence comes from the repository's docs and code comments |
+| The "attached benchmark reports and system handoff" were not attached (revision 1) | Revision 1's evidence came from the repository's docs. Revision 2 uses the owner's reference measurements. |
+| No nvcc (revision 2) | The `generate.cpp` hunks of patches 3 and 4 are syntax-checked only (E8) |
+| No two-conversation driver in the repository (revision 2) | Plan R4 needs the owner's own full-stack driver |
 | No `--dump-routing` trace anywhere | E5 not run |
 | No GPU, no nvcc, no hipcc | `generate.cpp` cannot be compiled; no GPU configure check of patch 2 |
 | `download.pytorch.org` refused by the network policy (HTTP 403) | No CPU torch, so vLLM's CPU-friendly scheduler and BlockPool tests were not run |
