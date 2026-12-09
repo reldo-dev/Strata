@@ -8,7 +8,15 @@ ullAvailPhys) and writes one CSV row. When the reading stays under `--abort-gib`
 whole process tree: the bench, the server it started and the engine. It never touches a process it did not start, so a
 production server on another port keeps running. Exit code: the command's, or 3 when the guard stopped it.
 
-Standard library only. Written for the local validation plan; tested on Linux with a fake meminfo (see --selftest).
+On Linux each row also records what the process tree holds, from /proc (summed over the command and every process it
+started): RssAnon, RssFile (mapped files: the GGUF pages a prompt reads), RssShmem, VmLck and VmPin, the bytes it read
+from and wrote to storage (/proc/PID/io read_bytes and write_bytes, physical I/O, not page-cache hits), and the system's
+Cached and Dirty. That stands in for the Windows samplers of a harness (typeperf, a working-set walk) on Linux. A
+cudaHostAlloc buffer is counted in RssAnon or RssShmem, depending on the driver; VmLck/VmPin show whether it is locked.
+On Windows those columns stay empty.
+
+Standard library only. Written for the local validation plan; tested on Linux with a fake meminfo and a real child that
+allocates and writes (see --selftest).
 """
 from __future__ import annotations
 
@@ -43,6 +51,73 @@ def available_gib(meminfo: str = "/proc/meminfo") -> float:
     raise OSError(f"no MemAvailable in {meminfo}")
 
 
+TREE_KEYS = ("RssAnon", "RssFile", "RssShmem", "VmLck", "VmPin")
+COLUMNS = ["t_s", "available_gib", "cached_gib", "dirty_mib", "tree_procs"] + \
+          ["tree_" + k.lower() + "_mib" for k in TREE_KEYS] + ["tree_read_mib", "tree_write_mib"]
+
+
+def _descendants(root: int) -> list[int]:
+    """root and every live process below it, from the PPid lines in /proc."""
+    kids: dict[int, list[int]] = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(d))
+    out, todo = [], [root]
+    while todo:
+        p = todo.pop()
+        out.append(p)
+        todo += kids.get(p, [])
+    return out
+
+
+def tree_sample(root: int, meminfo: str = "/proc/meminfo") -> dict:
+    """The tree's memory and I/O, and the system's Cached and Dirty (Linux only; {} elsewhere)."""
+    if not os.path.isdir("/proc/self"):
+        return {}
+    r = {k: 0 for k in TREE_KEYS}
+    r.update(read=0, write=0, procs=0)
+    for pid in _descendants(root):
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    k, _, v = line.partition(":")
+                    if k in TREE_KEYS:
+                        r[k] += int(v.split()[0])          # kB
+            with open(f"/proc/{pid}/io") as f:
+                for line in f:
+                    k, _, v = line.partition(":")
+                    if k == "read_bytes":
+                        r["read"] += int(v)
+                    elif k == "write_bytes":
+                        r["write"] += int(v)
+            r["procs"] += 1
+        except (OSError, ValueError):
+            continue
+    try:
+        with open(meminfo) as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                if k in ("Cached", "Dirty"):
+                    r[k] = int(v.split()[0])
+    except OSError:
+        pass
+    return r
+
+
+def _row(t: float, a: float, s: dict) -> list[str]:
+    if not s:
+        return [f"{t:.1f}", f"{a:.3f}"] + [""] * (len(COLUMNS) - 2)
+    return [f"{t:.1f}", f"{a:.3f}", f"{s.get('Cached', 0) / 2**20:.3f}", f"{s.get('Dirty', 0) / 1024:.1f}",
+            str(s["procs"])] + [f"{s[k] / 1024:.1f}" for k in TREE_KEYS] + \
+           [f"{s['read'] / 2**20:.1f}", f"{s['write'] / 2**20:.1f}"]
+
+
 def stop_tree(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
@@ -67,7 +142,7 @@ def guard(cmd: list[str], abort_gib: float, every: float, grace: float, csv_path
     out = open(csv_path, "w", newline="") if csv_path else None
     w = csv.writer(out) if out else None
     if w:
-        w.writerow(["t_s", "available_gib"])
+        w.writerow(COLUMNS)
     t0 = time.time()
     low_since = None
     lowest = float("inf")
@@ -78,7 +153,7 @@ def guard(cmd: list[str], abort_gib: float, every: float, grace: float, csv_path
             lowest = min(lowest, a)
             t = time.time() - t0
             if w:
-                w.writerow([f"{t:.1f}", f"{a:.3f}"])
+                w.writerow(_row(t, a, tree_sample(proc.pid, meminfo) if sys.platform != "win32" else {}))
                 out.flush()
             if a < abort_gib:
                 low_since = t if low_since is None else low_since
@@ -118,6 +193,24 @@ def selftest() -> int:
         f.write("MemAvailable: 8388608 kB\n")   # 8 GiB: the command finishes on its own
     rc = guard([sys.executable, "-c", "raise SystemExit(7)"], abort_gib=3.0, every=0.1, grace=0.3, csv_path=None, meminfo=fake)
     assert rc == 7, rc
+    # a real child that holds 256 MiB of anonymous memory and writes 64 MiB to a file: the tree columns must see both
+    with open(fake, "w") as f:
+        f.write("MemAvailable: 8388608 kB\nCached: 1048576 kB\nDirty: 2048 kB\n")
+    blob = os.path.join(d, "blob")
+    code = ("import os,time; b=bytearray(256<<20); b[::4096]=b'x'*(len(b)//4096); "
+            f"f=open({blob!r},'wb'); f.write(os.urandom(64<<20)); f.flush(); os.fsync(f.fileno()); f.close(); time.sleep(2)")
+    g = os.path.join(d, "g2.csv")
+    rc = guard([sys.executable, "-c", code], abort_gib=3.0, every=0.2, grace=0.3, csv_path=g, meminfo=fake)
+    assert rc == 0, rc
+    rows = list(csv.DictReader(open(g)))
+    assert rows and list(rows[0].keys()) == COLUMNS
+    if sys.platform != "win32":
+        anon = max(float(r["tree_rssanon_mib"] or 0) for r in rows)
+        wrote = max(float(r["tree_write_mib"] or 0) for r in rows)
+        assert anon >= 200, anon
+        assert wrote >= 60 or os.environ.get("MEM_GUARD_NO_IO_ACCT"), wrote   # 0 where the kernel keeps no task I/O accounting
+        assert rows[0]["cached_gib"] == "1.000" and rows[0]["dirty_mib"] == "2.0"
+        print(f"mem_guard selftest: tree peak RssAnon {anon:.0f} MiB, written {wrote:.0f} MiB")
     print("mem_guard selftest: PASS")
     return 0
 

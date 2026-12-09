@@ -49,7 +49,7 @@ Five tests build and pass on the CPU, but are registered only inside the CUDA/HI
 
 So `cpu-check` never runs them. Two of them, `ple_residency_test` and `auto_cache_test`, cover problems 1 and 8.
 **Patch 2** ([experimental-patches/0002-…](experimental-patches/0002-Engine-cpu-check-register-five-host-only-policy-test.patch))
-registers them in CPU-only builds. [ran] 5/5 pass in 1.35 s. Not checked: a GPU configure for duplicate targets (plan R1).
+registers them in CPU-only builds. [ran] 5/5 pass in 1.35 s. A GPU configure and build of the `strata` target with patch 2 ran in the cloud (cloud results, E11); `STRATA_BUILD_TESTS=ON` with CUDA was not configured.
 
 ### The server and its fake engine
 
@@ -83,7 +83,7 @@ fault.
 
 That copy can drift from the engine. It is the one place where Strata tests a re-implementation instead of the production code.
 
-Both tools are blocked on the same input: no trace exists in the repository (plan R5).
+Both tools are blocked on the same input: no trace exists in the repository (validation plan, "What is still missing").
 
 ## 2. Decision per test need
 
@@ -139,7 +139,7 @@ not reuse. The architecture review's "do not build a simulator" stands.
 **Real routing traces.** The only verified per-token expert traces for one of Strata's model families are for
 Qwen3.8-Flash-Next (`IvanPanzera/fnmr-qwen3.8-flash-next`, `6f51254e`). Limits: an IQ3_S quant, speculative decoding during
 capture, synthetic Italian prompts, context up to 2,048, and a license header that names other projects. None was verified for
-Qwen3.6 or Qwen4-35B-A3B. Strata's own expert profile stores ranks only, so plan R5 (one `--dump-routing` capture) is still the
+Qwen3.6 or Qwen4-35B-A3B. Strata's own expert profile stores ranks only, so one `--dump-routing` capture on the laptop (validation plan, "What is still missing") is still the
 way to get a trace of the user's own workload.
 
 **What Strata's server lacks for these tools** (static reading of `terminal/serve/`): no `/v1/completions` route, and no
@@ -170,6 +170,6 @@ to link. Use it to run the existing wrapped tests and to check host code before 
 
 ## 5. Not verified
 
-- A GPU configure with patch 2 (plan R1).
+- A GPU configure with patch 2 and `STRATA_BUILD_TESTS=ON` (the `strata` target alone compiled in the cloud, E11).
 - Windows and macOS runs of `cpu-check`. The cloud run was Linux only.
 - vLLM's and SGLang's own CPU tests: not run (torch blocked; the SGLang command was denied).

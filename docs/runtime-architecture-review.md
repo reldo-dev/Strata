@@ -41,7 +41,7 @@ budget, 7 GiB resident headroom. Measured there, by the owner:
 
 Production 0.1.76 against `3c18849`: the lend region, RAM budget, prompt planner and conversation cache are the same code. The
 one engine difference that matters here is an out-of-memory retry for speculative verify windows that production lacks
-(details in the [validation plan](local-validation-plan.md#production-0176-against-the-source-used-here)).
+(details in the [validation plan](local-validation-plan.md#the-foundation)).
 
 | Priority | Item | State after revision 2 | Next step |
 |---|---|---|---|
@@ -52,6 +52,36 @@ one engine difference that matters here is an out-of-memory retry for speculativ
 | 5 | Outside implementations | No better prefill planner found. Basalt's elastic slot K/V is the one reusable lead. | See the [reuse matrix](ecosystem-reuse-matrix.md#6-challenge-does-a-better-implementation-already-exist) |
 
 Dropped for now, as asked: the 2048 MiB cache-budget cliff, 256K contexts, four slots, an 8192 MiB RAM conversation cache.
+
+## Revision 4: the reference computer's reports
+
+Three reports from the reference computer (2026-12-08: a parallel-slots test, a memory investigation, and a technical handoff)
+arrived after revision 3. They are not in the repository. They measure on 0.1.76 and Windows 11 what this review had only read.
+"(report)" marks their numbers.
+
+| Problem | What this review said | What the reports measured | Verdict |
+|---|---|---|---|
+| 1. Prompt-path reads | The lend region is sized from the chunk at start; on one GPU the RAM copy fills the complement first, so a large chunk's lent experts are re-read from the file (static) | Lent slots / of them in the RAM copy: 4096, 1,415 / 697-744; auto (5,888), 1,898 / 747; 2048, 865 / 789-812; 1024, 590 / 590. File reads 44-47 GB, 85 GB, 5.6-6.8 GB, none (report) | Confirmed by measurement |
+| 3. Checkpoint copies | Copies outside the cache budget: the main chain and each slot's chain, about 66 MB each (static) | 31 blocks of 62-63 MB kept (1.95 GB); 20 fresh copies, 3 reused; the explicit pools small (report) | Consistent: about 12 in the 768 MiB cache plus 18 in three chains of 6. Patch 4 prints the real split. |
+| 4. Park copies | A park copies the snapshot while the spill writer may still hold the previous image (static) | A 658 MB park with another spill running took Available from 3.65 to 2.93 GB in one second (report) | Consistent |
+| 5. Solo and slot sessions | With `--batch` the main session is kept beside the slots (revision 2) | Three pinned host K/V of 0.50 GiB (main + 2 slots); 0.29 GiB VRAM per slot session from the expert cache; a 2 s pause of a running job when a chat was admitted ("slot copy + prompt read") (report) | Confirmed and sized: "slot 0 is the main session" would save one 0.50 GiB pinned K/V, one 0.29 GiB VRAM session, and the copy into the slot |
+| 6. K/V on demand | Applies only with streamed host K/V; "check `--kv-resident` first" | `--kv-resident 16384`: K/V is streamed, and each session pins the whole 64K context (report) | Applies. The workload's conversations are 16K, 19K and 42K tokens: 0.125, 0.15 and 0.33 GiB of k8v4 host K/V each (816 B x 10 layers per token), against 0.50 GiB pinned per session |
+| 7. Latency | A chat beside a long read waits for chunk boundaries | Chat beside the 42K read: 8.4 tok/s with 5 gaps over 1 s at share 0.5; 14.0 tok/s and 2 gaps at share 2.0 (report) | Confirmed |
+
+Two things change the reading for the target system:
+- **Linux.** On Ubuntu the mapped GGUF pages are page cache: they count as available and are dropped under pressure. So on Linux
+  problem 1 costs time and physical reads rather than available RAM, and pinned memory (K/V, the expert copy) is what pressure
+  leaves. That moves problems 5 and 6 (pinned host K/V) up, and makes problem 1 a speed question first.
+- **Settings already found.** `--prefill 2048` with decode share 2.0 and parking on is the report's best balance. A patch must beat
+  that, not the auto chunk.
+
+| Priority (revision 4) | Item | Why | Next step |
+|---|---|---|---|
+| 1 | Recurrent-state copies and transient park copies (problems 3, 4) | They are what stopped the full-stack run | Plan A2 (split), then A7 or a patch that bounds slot chains and frees held images |
+| 2 | Pinned host K/V on demand (problem 6) | 1.5 GiB pinned for sessions that use 0.13-0.33 GiB each | Upstream #8712's lazy host K/V as arm A5 (see "Upstream pull requests"); our own design only if it does not fit |
+| 3 | The extra session (problem 5) | 0.50 GiB pinned and 0.29 GiB VRAM | "Slot 0 is the main session", after A2/A5 show what is left |
+| 4 | Prompt-path reads (problem 1) | Solved by a setting at a measured cost of about 17% prompt speed | Plan A3: does patch 3 win back the 17% without the reads? |
+| 5 | Chat gaps beside a long read (problem 7) | Measured; decode share 2.0 already helps | Upstream #9041 as arm A4 |
 
 ## The five steps
 
@@ -413,21 +443,26 @@ The four experimental branches:
 - **Copy-on-write K/V paging** (problem 4), until a workload that branches past 262K tokens is measured.
 - **A unified memory manager** (problem 2), until it is tied to a failure rate.
 
-## Order of work (revision 2)
+## Order of work (revision 4)
 
-Nothing is merged yet. The experimental branches stay separate until the reference computer has run them.
+Nothing is merged. The experimental branches stay separate until the reference computer has run them. Plan steps named R0-R5
+in the revision 2 and 3 text above refer to the plan's revision 3. In revision 4, R0 is answered by the reports, R1-R3 prepare
+the branches, engines and configs, revision 3's R3 and R4 become arms A1-A3 (and A7), and R5's upstream work becomes A4-A6.
 
-1. Plan R0: read the existing logs. No GPU time, and it decides which R3 arms matter.
-2. Plan R1: build the four patches on the reference computer; this is the first nvcc compile of patches 3 and 4.
-3. Plan R3: the prompt-read fix. If a `--prefill` setting is enough, change the config and keep patch 3 as an experiment.
-4. Plan R4: the recurrent-state accounting. Then write the smallest of the three follow-ups it points to.
-5. Patch 1 and 2: merge after R1 passes on this PC (they were already ready).
-6. Later: the routing trace, the admission change, the one-slot cost, then slot 0 as the solo session and elastic host K/V.
+1. Already done in the cloud: the unmodified tree and the stack compile and link for SM 8.9 with CUDA 12.9 (cloud results, E11).
+2. Plan R1-R3: build the engines on the laptop with `build_pair.py`, make the test configs.
+3. Plan A1-A3 (three loads, `conctest2.py` unchanged in each): the Ubuntu reference, the stack's default path with the
+   recurrent-state split, and the reservation at chunk 4096 against `--prefill 2048`.
+4. From A2's split: the smallest follow-up for problem 3 (bound the slot chains, or free the spill writer's images after a park),
+   or the settings arm A7.
+5. Plan A4-A6: upstream #9041, #8712's lazy host K/V and #8908, each alone.
+6. Then "slot 0 is the main session" (problem 5), sized by what A2 and A5 leave.
 
 ## Unresolved assumptions
 
-- Revision 2: the exact production build commit (read `BUILD.json`); whether the config uses `--kv-resident`; the driver of the
-  owner's full-stack test (plan R4 needs it); the per-expert blob size of IQ3_XXS, which decides how many lent slots fit in RAM.
+- Revision 2: the exact production build commit (read `BUILD.json`); the per-expert blob size of IQ3_XXS, which decides how many
+  lent slots fit in RAM. Answered by the reports (revision 4): the config uses `--kv-resident 16384`; the driver is the owner's
+  `conctest2.py`, which is not in the repository.
 - Byte sizes in E2 come from one model at int8 K/V on a P100. The read-time line in E4 comes from one RTX 3090.
 - Every "static" cause above was read from code, not traced at run time.
 - The external engines' behaviour was read at one commit each. It was run only for llama.cpp (on the CPU).
