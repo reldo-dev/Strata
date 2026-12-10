@@ -8,6 +8,9 @@ only when asked (`--arms A6-orig`). The script now runs `conctest2.py`'s real co
 model loads, and `--baseline` runs A1 alone first. A2, A3 and A4 are void, like A5 and A6, when their setting never acts. An
 adversarial review of the runner found 12 ways to break it, each shown by a run; all are fixed (cloud results E19).
 
+Before Ubuntu is installed, the bundle's correctness smoke tests can run in WSL2 on the same computer, behind a read-only
+probe: [wsl-smoke-and-migration.md](wsl-smoke-and-migration.md). It also prepares the files for the move.
+
 Revision 5 made the local run one command. The engines are built in the cloud and kept as a checked bundle. One script checks
 the computer, runs every arm with the memory guard, and writes one summary. The script was dry-run here against the server's mock
 engine, including the failure cases. Revision 4's arms, decisions and reuse of the reports are unchanged.

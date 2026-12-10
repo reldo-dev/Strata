@@ -1,0 +1,31 @@
+{
+ "_comment": "GPU smoke test under WSL2 (wsl_smoke.sh --gpu): correctness only, no benchmark. A1 is the unmodified engine, A6 the corrected K/V pool; A6 is void (exit 10) when the pool cannot start here. ${VARS} come from wsl_smoke.sh. Not comparable with native Ubuntu numbers.",
+ "out": "${OUT}",
+ "prod_config": "${CFG2}",
+ "manifest": "${BUNDLE}/manifest.json",
+ "bundle_dir": "${BUNDLE}",
+ "server": "${BUNDLE}/src/base/terminal/serve/server.py",
+ "server_python": "${PY}",
+ "engine": "strata",
+ "port": 8090,
+ "abort_gib": 2.0,
+ "min_free_mib": 4096,
+ "idle_s": 10,
+ "cooldown_s": 0,
+ "gpu_temp_max_c": 95,
+ "cooldown_max_s": 60,
+ "ready_timeout_s": 3600,
+ "driver_timeout_s": 3600,
+ "drop_caches": false,
+ "min_disk_gib": 10,
+ "expert_budget": "check",
+ "smoke_driver": true,
+ "common_env": {"STRATA_BATCH_DECODE_SHARE": "2.0", "STRATA_RESIDENT_HEADROOM_GIB": "7"},
+ "drivers": ["${PY} ${WSLDIR}/isolation_driver.py --url {base_url} --out {out}/{arm}"],
+ "arms": [
+  {"name": "A1", "build": "base"},
+  {"name": "A6", "build": "kvpoolfix", "server": "${BUNDLE}/src/kvpoolfix/terminal/serve/server.py",
+   "env": {"STRATA_KV_POOL": "1", "STRATA_KV_POOL_TOKENS": "131072", "STRATA_KV_POOL_VRAM_MIB": "228"}, "require_log": ["strata kv-pool: ON"]}
+ ],
+ "optional_arms": []
+}
