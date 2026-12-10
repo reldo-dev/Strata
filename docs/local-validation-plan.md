@@ -59,7 +59,7 @@ What the bundle holds (cloud results, E14):
 
 | Part | What it is |
 |---|---|
-| `base/`, `stack/`, `itl/`, `kvlazy/`, `kvpool/`, `kvpoolfix/` | The six engines (`strata`), built here from their commits by one `build_pair.py` run with the release settings for SM 8.9 and CUDA 12.9. The library path is set to the bundle's `lib/`. `kvpool` is pull request #8908 as it is (`exp/kv-pool`, `33063c7`); `kvpoolfix` is the corrected one (`exp/kv-pool-fix`, `529287e`; its engine is the same file as at `864f933`). Their names, commits and SHA-256s are in the manifest, so the two are never confused. |
+| `base/`, `stack/`, `itl/`, `kvlazy/`, `kvpool/`, `kvpoolfix/` | The six engines (`strata`), built here from their commits by one `build_pair.py` run with the release settings for SM 8.9 and CUDA 12.9. The library path is set to the bundle's `lib/`. `kvpool` is pull request #8908 as it is (`exp/kv-pool`, `33063c7`); `kvpoolfix` is the corrected one (`exp/kv-pool-fix`, `dc691d2`; its engine is the same file as at `864f933`). Their names, commits and SHA-256s are in the manifest, so the two are never confused. |
 | `lib/` | The CUDA runtime libraries the engines load: `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` (12.9), added by `fetch_bundle.sh` and checked against `SHA256SUMS`. The driver's `libcuda.so.1` comes with the NVIDIA driver. |
 | `runtime-lock.txt`, `toolkit-lock.txt` | The runtime's 9 conda-forge packages, and the whole build toolkit's 35, each with its MD5: the same libraries, or the same compiler, can be installed again. |
 | `src/NAME/terminal/` | The server of each build's commit. A6 runs `src/kvpoolfix/`'s server; A6-orig runs `src/kvpool/`'s. |

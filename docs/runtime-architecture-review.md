@@ -531,6 +531,9 @@ pull request as it is. It runs `exp/kv-pool-fix`:
   between taking the control lines and the send (a window older than the pool), the queue deadline did not cover the wait
   for the control lines, a later pass of the same request met a stale deadline, and "kvpool full" without `--batch` was a
   400. Each is a test now; all four are fixed (`529287e`).
+- An outside audit then showed the generation check ran too early: a restart that finished between the check and the write
+  still sent the request's line to the new engine, and the next request read its reply. The check now runs at the write,
+  under the write lock (`dc691d2`). Upstream's `_send_for` has the same order (from reading the code, not run).
 - In the engine (E17), a session restore the pool cannot hold is refused before any write, instead of ending the engine.
   That needs `--batch 0`, so it is not reachable with the reference config; revision 5 rated it medium for the wrong
   configuration. The preemption shortfall after a pinned-RAM failure is the real need now; rated low.
