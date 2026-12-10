@@ -1027,6 +1027,59 @@ class Isolation(KvPoolCase):
                 self.tmp.cleanup()
                 self.tmp = None
 
+    def test_a_restart_after_the_check_and_before_the_write(self):
+        """An outside audit (unittest file audit_restart_gap.py): a restart that finishes between _send_for's check and
+        the write.  Before the fix A's BGEN went to the new engine, and the next request C read A's reply ([124000])."""
+        e = self.start(budget=8192, step=0.01)
+        b = self.running(11, 300, 200, name="B")
+        a = Req(e, fk.structured(12, 30, 300), 40, "A")
+        real, fired, errors = e._send, [], []
+
+        def restart():
+            try:
+                e.restart()
+            except Exception as exc:                    # noqa: BLE001 (recorded, then asserted empty)
+                errors.append(repr(exc))
+
+        def hook(text):
+            if threading.current_thread() is a.thread and text.startswith(("BGEN ", "GEN ")) and not fired:
+                fired.append(text.split()[0])
+                t = threading.Thread(target=restart)
+                t.start()
+                t.join(15)
+                self.assertFalse(t.is_alive(), "the restart did not finish")
+                self.assertFalse(errors, errors)
+            return real(text)
+        with mock.patch.object(e, "_send", hook):
+            a.start()
+            self.assertTrue(a.join(20), "A never ended")
+            self.assertTrue(b.join(20), "B never ended")
+        self.assertTrue(fired, "the restart point was never reached")
+        self.assertEqual(a.outcome, "error")
+        self.assertIsInstance(a.exc, self.ALLOWED_ERRORS)
+        self.assertEqual(a.tokens, [])
+        c = Req(e, fk.structured(13, 10, 100), 15, "C").start()
+        self.assertTrue(c.join(20))
+        self.assertEqual(c.tokens, fk.reply_of(13, 10), "C read another request's reply")
+        self.recovers()
+        self.assert_clean_slots()
+
+    def test_a_stop_is_checked_at_the_write(self):
+        """_control's STOP (and every _send_for line) is checked again under the write lock: after a restart that
+        finished since the request's own check, nothing is written to the new engine."""
+        e = self.start(budget=8192, step=0.01)
+        old = e.lines
+        e.restart()
+        sent = []
+        with mock.patch.object(e.proc.stdin, "write", side_effect=lambda x: sent.append(x)):
+            with self.assertRaises(EngineDied):
+                e._send_if(lambda: old is e.lines and not getattr(e, "starting", False), "STOP")
+            with self.assertRaises(EngineDied):
+                e._send_for(e.gen - 1, "BSTOP 0")
+        self.assertEqual(sent, [])
+        self.recovers()
+        self.assert_clean_slots()
+
     RESTART_SEEDS = int(os.environ.get("STRATA_KVPOOL_RESTART_SEEDS", "8"))
 
     def one_restart(self, seed):

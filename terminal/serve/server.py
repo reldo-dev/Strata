@@ -832,6 +832,12 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+# kv-pool fix (#4451): the check a request's line must pass at the moment it is written (set by _send_if, for one write, on
+# that request's thread).  Checked under the write lock, after the process is read: a restart that finished between an
+# earlier check and the write would otherwise give this request's line to the new engine.
+_SEND_GUARD = threading.local()
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1709,10 +1715,14 @@ class StrataEngine:
 
     def _send(self, text: str):
         btrace("send>", text[:60])
+        guard = getattr(_SEND_GUARD, "check", None)
         try:
             with self.wlock:
-                self.proc.stdin.write(text + "\n")
-                self.proc.stdin.flush()
+                proc = self.proc                        # first: the process this line goes to (restart() sets a new one
+                if guard is not None and not guard():   # only while `starting`, and moves `gen` before it clears it)
+                    raise EngineDied("the engine restarted before this request's line was written; it was not sent")
+                proc.stdin.write(text + "\n")
+                proc.stdin.flush()
         except (OSError, AttributeError, ValueError):    # the pipe is gone (or a restart's close() took the process;
             # #6055: close() closed stdin - a write then raises ValueError, which reached the client as a 400 "malformed")
             if getattr(self, "closing", False):
@@ -1728,7 +1738,15 @@ class StrataEngine:
             # kv-pool fix: restart() sets the new process before it moves `gen` (at READY): a line written now would reach
             # the new engine while this request reads the old one's queue
             raise EngineDied("the engine is restarting; this request was not sent")
-        self._send(text)
+        self._send_if(lambda: self.gen == born and not getattr(self, "starting", False), text)
+
+    def _send_if(self, ok, text: str):
+        """_send(text), if ok() still holds when the line is written (kv-pool fix: see _SEND_GUARD)."""
+        _SEND_GUARD.check = ok
+        try:
+            self._send(text)
+        finally:
+            _SEND_GUARD.check = None
 
     def _quarantine_control(self, until: str, born: int, lines_q, slot, holding: bool) -> None:
         """#4451: a request left (cancel, disconnect, error) and the engine has not yet given the line that ends its
@@ -1783,7 +1801,8 @@ class StrataEngine:
 
         def send_stop():
             if lines_q is self.lines:               # (a STOP to the engine that replaced this one would stop another request)
-                self._send("STOP")
+                # kv-pool fix: checked again at the write (a restart can finish between the check and the write)
+                self._send_if(lambda: lines_q is self.lines and not getattr(self, "starting", False), "STOP")
         while True:
             if held is not NO_LINE:
                 line, held = held, NO_LINE
@@ -1975,7 +1994,7 @@ class StrataEngine:
             return                                      # (and the wait below would read) a request of the NEW engine
         born = self.gen if born is None else born
         try:
-            self._send(f"BSTOP {slot}")
+            self._send_for(born, f"BSTOP {slot}")      # kv-pool fix: to this slot's engine only, checked at the write
         except EngineDied:
             pass
         q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
